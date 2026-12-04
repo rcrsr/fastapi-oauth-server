@@ -57,7 +57,7 @@ With a hook, the hook decides whenever `scope` is omitted or carries an unknown 
 
 ### Extras
 
-The required dependencies are `fastapi` and `pydantic`. Everything else sits behind an extra:
+The required dependencies are `fastapi` and `pydantic`. Everything else sits behind an extra. The package has no release yet, so install from the repository until the first release; the commands below show the names the extras will have on PyPI.
 
 | Extra | Install | Enables |
 |-------|---------|---------|
@@ -89,7 +89,7 @@ The library persists three kinds of state through store contracts, plus short-li
 
 The library stores only hashes of refresh tokens and client secrets. Never persist a plaintext secret.
 
-A grant is the single record for one user, client, and resource. Each completed authorization adds a refresh-token family to it. Presenting an already used refresh token from any family deletes the grant and all its refresh tokens. A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up of the same tuple. A replayed authorization code deletes the grant it produced when the same client presents it; a different client's replay leaves the grant alone: the library keeps a short-lived record of the grant id under the code's hash for the rest of the code's lifetime. Revocation deletes the grant. Access tokens carry a `grant_id` claim, and verification fails once the grant is gone. Verification and access-token revocation never fetch a client metadata document: they accept a stored, enabled client, or an HTTPS document URL client id while client metadata documents are enabled. Turning documents off is therefore the cut-off for the tokens of document clients. Withdrawing a document does not revoke tokens issued before they expire. Deleting an app-stored client whose id is a document URL does not invalidate its tokens while documents are on.
+A grant is the single record for one user, client, and resource. Each completed authorization adds a refresh-token family to it. Presenting an already used refresh token from any family deletes the grant and all its refresh tokens. A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up of the same tuple. A replayed authorization code deletes the grant it produced when the same client presents it; a different client's replay leaves the grant alone: the library keeps a short-lived record of the grant id under the code's hash for the rest of the code's lifetime. Revocation deletes the grant. Access tokens carry a `grant_id` claim, and verification fails once the grant is gone. Token verification never fetches a client metadata document: it accepts a stored, enabled client, or an HTTPS document URL client id while client metadata documents are enabled. The revoke endpoint authenticates the client first, so it may fetch the document of a URL-form client id. Turning documents off is therefore the cut-off for the tokens of document clients. Withdrawing a document does not revoke tokens issued before they expire. Deleting an app-stored client whose id is a document URL does not invalidate its tokens while documents are on.
 
 `EphemeralStore` holds pending requests, authorization codes, short-lived records of redeemed codes (code hash to grant id, kept for the rest of the code's lifetime), and cached client metadata documents under a time-to-live. `get_and_delete` must return a value to exactly one concurrent caller, and `set_if_absent(key, value, ttl)` must store only when the key is absent, returning `True` to exactly one concurrent caller and never overwriting; a pending request's user binding relies on it. An expired key counts as absent, and `ttl` must be positive: a shorter or non-positive `ttl` is raised to one second. Values must not be evicted before their TTL, because a pending request and its user binding live under separate keys, and an independently evicted binding lets another signed-in holder of the request reference bind it; for Redis, use `maxmemory-policy noeviction`. With several processes, use `RedisEphemeralStore` (Redis 6.2 or later, for `GETDEL`; `set_if_absent` uses `SET NX EX`).
 
@@ -167,7 +167,9 @@ async def on_grant(
 
 `rate_limit(request, endpoint)` runs first on every endpoint, before `current_user`. Return True to allow and False to refuse the request with `temporarily_unavailable` and status 429. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500. `endpoint` is an `Endpoint` member.
 
-When client metadata documents are on, each document client id that is not cached costs one outbound fetch per `/authorize` request, and the server does not limit that rate itself. Return False for `Endpoint.AUTHORIZE` to bound it.
+When client metadata documents are on, each document client id that is not cached costs one outbound fetch on `/authorize`, `/token`, `/revoke`, and the consent details and decision routes (`Endpoint.CONSENT`), and the server does not limit that rate itself. Return False for `Endpoint.AUTHORIZE`, `Endpoint.TOKEN`, `Endpoint.REVOKE`, and `Endpoint.CONSENT` to bound it.
+
+Set `rate_limit` for public deployments: an unauthenticated `/authorize` stores a pending record per request, and an open `/register` stores a client per request.
 
 ```python
 from fastapi import Request

@@ -22,7 +22,10 @@ uv run pytest tests/test_version.py::test_package_version_matches_pyproject -v
 
 # Run tests by marker
 uv run pytest -m unit
-uv run pytest -m integration
+uv run pytest -m "integration and not perf"
+
+# Run the wall-clock performance tests (excluded by default; CI runs them non-blocking)
+uv run pytest --no-cov -m perf
 
 # Run tests without coverage (faster iteration)
 uv run pytest --no-cov
@@ -80,7 +83,7 @@ Add each new module to this list and to `tach.toml` when it is created.
 
 - Tests use pytest + pytest-asyncio.
 - Integration tests use `httpx2.AsyncClient` with a per-test `FastAPI()` app.
-- Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers.
+- Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers. Wall-clock latency tests also carry `@pytest.mark.perf`, which `addopts` excludes by default.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
 - Write flat `test_verb_noun_scenario` functions (no test classes) and name fixtures with `@pytest.fixture(name=...)`.
 - Bug fixes start with a failing regression test.

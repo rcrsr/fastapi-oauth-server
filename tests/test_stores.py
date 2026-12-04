@@ -778,6 +778,45 @@ async def test_redis_store_concurrent_get_and_delete_yields_one_value(redis_stor
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_redis_store_get_and_delete_issues_single_getdel_command(
+    redis_store: RedisEphemeralStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    original = redis_client.getdel
+
+    async def spy(name: str) -> object:
+        calls.append(name)
+        return await original(name)
+
+    monkeypatch.setattr(redis_client, "getdel", spy)
+    await redis_store.set("code", "secret", timedelta(seconds=60))
+
+    assert await redis_store.get_and_delete("code") == "secret"
+
+    assert calls == ["fastapi-oauth-server:code"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_set_if_absent_issues_single_set_with_nx_and_expiry(
+    redis_store: RedisEphemeralStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str, dict[str, object]]] = []
+    original = redis_client.set
+
+    async def spy(name: str, value: str, **options: object) -> object:
+        calls.append((name, value, options))
+        return await original(name, value, **options)
+
+    monkeypatch.setattr(redis_client, "set", spy)
+
+    assert await redis_store.set_if_absent("jti", "1", timedelta(seconds=30))
+
+    assert calls == [("fastapi-oauth-server:jti", "1", {"ex": 30, "nx": True})]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_redis_store_value_survives_second_instance_on_same_server(
     redis_store: RedisEphemeralStore, fake_server: FakeServer
 ) -> None:
@@ -1018,7 +1057,7 @@ async def test_exchange_code_concurrently_yields_exactly_one_success(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_refresh_token_concurrently_yields_one_new_pair_and_deletes_grant(
+async def test_refresh_token_concurrently_yields_at_most_one_new_pair_and_deletes_grant(
     make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
 ) -> None:
     grants = _YieldingGrantStore()
@@ -1032,10 +1071,28 @@ async def test_refresh_token_concurrently_yields_one_new_pair_and_deletes_grant(
     )
 
     successes = [r for r in responses if r.status_code == 200]
+    # Reuse detection may delete the grant while the winner is still issuing, so zero successes is legitimate.
     assert len(successes) <= 1
     assert {r.json()["error"] for r in responses if r.status_code != 200} == {"invalid_grant"}
     assert await grants.get_grant(grant_id) is None
     assert grants._refresh_tokens == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refresh_token_once_yields_exactly_one_new_pair(
+    make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    grants = _YieldingGrantStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), grant_store=grants)
+    code = await _approve(http, await _start_request(http))
+    first = (await http.post(_TOKEN, data=_exchange_form(code))).json()
+
+    response = await http.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+
+    assert response.status_code == 200
+    assert response.json()["refresh_token"] != first["refresh_token"]
+    assert len(grants._refresh_tokens) == 2
 
 
 @pytest.mark.integration

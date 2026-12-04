@@ -177,6 +177,8 @@ class TokenEndpoint:
             client_id, secret = form.get("client_id"), form.get("client_secret")
         else:
             client_id, secret = header
+            if not secret:
+                secret = None
             if "client_secret" in form or form.get("client_id", client_id) != client_id:
                 raise OAuthError(ErrorCode.INVALID_REQUEST)
         if not client_id:
@@ -216,6 +218,8 @@ class TokenEndpoint:
             absolute_expires_at,
             issue_refresh=GrantType.REFRESH_TOKEN in client.grant_types,
         )
+        # The tombstone is written after issuance, so only a replay after this request finishes
+        # revokes the grant; a concurrent second redemption is refused but revokes nothing.
         remaining = record.issued_at + EPHEMERAL_LIFETIME - models.utc_now()
         if remaining > timedelta(0):
             await settings.ephemeral_store.set(code_grant_key(code), grant.grant_id, remaining)

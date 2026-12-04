@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 
 from fastapi_oauth_server import InMemoryClientStore
 from fastapi_oauth_server.constants import ErrorCode
-from fastapi_oauth_server.errors import read_bounded_body
+from fastapi_oauth_server.errors import OAuthError, read_bounded_body
 from fastapi_oauth_server.models import ClientRecord
 
 _REGISTER = "/oauth/register"
@@ -109,6 +109,35 @@ async def test_register_client_secret_method_returns_secret_once_and_stores_hash
     assert stored is not None
     assert secret not in stored.model_dump_json()
     assert await store.verify_client_secret(data["client_id"], secret)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_client_ignores_server_controlled_fields_in_request(
+    client: httpx2.AsyncClient, store: _SpyClientStore
+) -> None:
+    response = await client.post(
+        _REGISTER,
+        json=_body(
+            token_endpoint_auth_method="client_secret_post",
+            client_id="pre-registered",
+            claimed=True,
+            client_secret="x",
+            client_id_issued_at=1,
+        ),
+    )
+
+    assert response.status_code == 201
+    data = response.json()
+    assert data["client_id"] != "pre-registered"
+    assert data["client_secret"] != "x"
+    assert data["client_id_issued_at"] != 1
+    stored = await store.get_client(data["client_id"])
+    assert stored is not None
+    assert stored.claimed is False
+    assert await store.get_client("pre-registered") is None
+    assert [s for _, s in store.created] == [data["client_secret"]]
+    assert not await store.verify_client_secret(data["client_id"], "x")
 
 
 @pytest.mark.integration
@@ -579,6 +608,20 @@ async def test_read_bounded_body_non_ascii_digit_content_length_is_not_parsed_as
     body = await read_bounded_body(Request(scope, receive), ErrorCode.INVALID_CLIENT_METADATA)
 
     assert body == b"{}"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_bounded_body_refuses_content_length_with_thousands_of_digits() -> None:
+    scope = {"type": "http", "method": "POST", "headers": [(b"content-length", b"9" * 5000)]}
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    with pytest.raises(OAuthError) as raised:
+        await read_bounded_body(Request(scope, receive), ErrorCode.INVALID_CLIENT_METADATA)
+
+    assert raised.value.code == ErrorCode.INVALID_CLIENT_METADATA
 
 
 @pytest.mark.integration

@@ -26,13 +26,13 @@ def validate_redirect_uri(uri: object) -> str:
 
     Raises:
         OAuthError: `invalid_redirect_uri` if the URI is not a string, contains a control
-            character or whitespace, is not HTTPS (or HTTP on `localhost`, `127.0.0.1`,
+            character, whitespace, or backslash, is not HTTPS (or HTTP on `localhost`, `127.0.0.1`,
             `[::1]`), or has a fragment, userinfo, or a reserved query key (compared after
             percent-decoding).
     """
     if not isinstance(uri, str) or not uri:
         raise OAuthError(ErrorCode.INVALID_REDIRECT_URI)
-    if any(ch.isspace() or not ch.isprintable() for ch in uri):
+    if "\\" in uri or any(ch.isspace() or not ch.isprintable() for ch in uri):
         raise OAuthError(ErrorCode.INVALID_REDIRECT_URI)
     parts = _parse(uri)
     if parts is None:
@@ -125,6 +125,8 @@ def _loopback_key(uri: str) -> tuple[str, str, str] | None:
     parts = _parse(uri)
     if parts is None:
         return None
-    if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS or "@" in parts.netloc or "#" in uri:
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS:
+        return None
+    if "@" in parts.netloc or "#" in uri or "\\" in uri:
         return None
     return (parts.hostname, parts.path, parts.query)

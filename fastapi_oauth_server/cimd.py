@@ -14,7 +14,9 @@ import ipaddress
 import json
 import logging
 import socket
+import ssl
 from datetime import timedelta
+from functools import cache
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import SplitResult, unquote, urlsplit
 
@@ -284,6 +286,17 @@ def _make_transport() -> "httpx.AsyncBaseTransport | None":
     return None
 
 
+@cache
+def _ssl_context() -> ssl.SSLContext:
+    """Return the TLS context shared by every pinned fetch, built on first use.
+
+    Building one loads the CA bundle, so it is built once instead of per request.
+    """
+    import httpx  # deferred: the cimd extra is optional
+
+    return httpx.create_ssl_context(trust_env=False)
+
+
 async def _pinned_fetch(parts: SplitResult, addresses: list[str], config: ClientMetadataConfig) -> MetadataResponse:
     """Fetch over a connection to a vetted address, trying each in order when a connection fails."""
     import httpx  # deferred: the cimd extra is optional
@@ -313,6 +326,7 @@ async def _fetch_from_address(parts: SplitResult, address: str, config: ClientMe
             transport=_make_transport(),
             follow_redirects=False,
             trust_env=False,
+            verify=_ssl_context(),
             timeout=config.timeout.total_seconds(),
         ) as client,
         client.stream(

@@ -73,7 +73,9 @@ class _Remote:
 
     async def getaddrinfo(self, host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
         self.lookups.append(host)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in self.addresses[host]]
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in self.addresses.get(host, [host])
+        ]
 
 
 @pytest_asyncio.fixture(name="remote")
@@ -297,6 +299,23 @@ async def test_fetch_client_document_opens_no_connection_to_special_use_host(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    ["https://127.0.0.1/x", "https://[::1]/x", "https://169.254.169.254/x", "https://localhost/x"],
+)
+async def test_fetch_client_document_opens_no_connection_to_special_use_host_in_url(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, url: str
+) -> None:
+    remote.addresses["localhost"] = ["127.0.0.1"]
+
+    error = await _refusal(config, cache, url)
+
+    assert error.code == ErrorCode.INVALID_CLIENT
+    assert remote.requests == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_fetch_client_document_refuses_when_any_resolved_address_is_special_use(
     remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore
 ) -> None:
@@ -391,13 +410,20 @@ async def test_fetch_client_document_abandons_slow_fetch_at_timeout(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_fetch_client_document_abandons_slow_app_fetch_at_timeout(
-    remote: _Remote, cache: InMemoryEphemeralStore
+    remote: _Remote, cache: InMemoryEphemeralStore, caplog: pytest.LogCaptureFixture
 ) -> None:
     async def slow(url: str, address: str) -> MetadataResponse:
         await asyncio.sleep(5)
-        return MetadataResponse(200, b"{}")
+        return MetadataResponse(200, json.dumps(_document()).encode())
 
-    await _refusal(ClientMetadataConfig(timeout=timedelta(milliseconds=50), fetch=slow), cache)
+    caplog.set_level(logging.WARNING, logger="fastapi_oauth_server.cimd")
+
+    started = asyncio.get_running_loop().time()
+    error = await _refusal(ClientMetadataConfig(timeout=timedelta(milliseconds=50), fetch=slow), cache)
+
+    assert error.code == ErrorCode.INVALID_CLIENT
+    assert asyncio.get_running_loop().time() - started < 2.0
+    assert any("timed out" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.integration
@@ -721,6 +747,11 @@ async def test_fetch_client_document_keeps_known_application_type_only(
     record = await fetch_client_document(_URL, config, cache)
 
     assert record.application_type == (declared if declared in ("web", "native") else None)
+
+
+@pytest.mark.unit
+def test_ssl_context_is_built_once_and_shared() -> None:
+    assert cimd._ssl_context() is cimd._ssl_context()
 
 
 @pytest.mark.unit
@@ -1165,7 +1196,7 @@ async def test_revoke_access_token_of_document_client_resolves_client_only_to_au
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_fetch_client_document_refuses_unreadable_cached_value_and_refetches(
+async def test_fetch_client_document_ignores_unreadable_cached_value_and_refetches(
     remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore
 ) -> None:
     remote.headers = {"Cache-Control": "max-age=60"}

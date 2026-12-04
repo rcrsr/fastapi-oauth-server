@@ -109,6 +109,8 @@ def _assert_rejected(argument: str, **overrides: object) -> pytest.ExceptionInfo
         "https://auth.example.com\n",
         "https://auth.example.com/\tx",
         "https://auth. example.com",
+        "https://auth.example.com\\@evil.example.com",
+        "https://auth.example.com/t\\x",
     ],
 )
 def test_validate_config_rejects_invalid_issuer(issuer: str) -> None:

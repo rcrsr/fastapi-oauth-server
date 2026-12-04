@@ -198,8 +198,10 @@ async def read_bounded_body(request: Request, code: ErrorCode) -> bytes:
         OAuthError: `code` when the declared or streamed size exceeds the bound.
     """
     declared = request.headers.get("content-length")
-    if declared is not None and declared.isascii() and declared.isdigit() and int(declared) > _MAX_BODY_BYTES:
-        raise OAuthError(code)
+    if declared is not None and declared.isascii() and declared.isdigit():
+        # Refuse an overlong digit string before int(), which raises past 4300 digits.
+        if len(declared) > len(str(_MAX_BODY_BYTES)) or int(declared) > _MAX_BODY_BYTES:
+            raise OAuthError(code)
     body = bytearray()
     async for chunk in request.stream():
         body += chunk

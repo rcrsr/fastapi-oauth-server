@@ -826,7 +826,7 @@ async def test_refresh_with_scope_outside_the_grant_fails_with_invalid_scope(
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("resource", "status"), [(_RESOURCE, 200), ("https://api.example.com/other", 400)])
-async def test_refresh_checks_resource_against_the_grant(
+async def test_refresh_checks_resource_against_the_grant_for_unconfigured_resource(
     client: httpx2.AsyncClient, ephemeral: InMemoryEphemeralStore, resource: str, status: int
 ) -> None:
     first = await _first_tokens(client, ephemeral)
@@ -836,6 +836,29 @@ async def test_refresh_checks_resource_against_the_grant(
     assert response.status_code == status
     if status == 400:
         _assert_error(response, 400, "invalid_target")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refresh_refuses_configured_resource_differing_from_grant_with_invalid_target(
+    server_kwargs: ServerKwargs,
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    other = "https://api.example.com/other"
+    app = FastAPI()
+    app.include_router(
+        OAuthServer(
+            **(server_kwargs | {"resources": [_RESOURCE, other], "client_store": clients, "ephemeral_store": ephemeral})
+        ).router
+    )
+    http = make_client(app)
+    first = await _first_tokens(http, ephemeral)
+
+    response = await http.post(_TOKEN, data=_refresh_form(first["refresh_token"], resource=other))
+
+    _assert_error(response, 400, "invalid_target")
 
 
 @pytest.mark.integration
@@ -1156,15 +1179,26 @@ async def test_malformed_basic_header_fails_with_invalid_client_and_challenge(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_public_client_sending_basic_id_with_empty_secret_fails_with_invalid_client(
+async def test_public_client_sending_basic_id_with_empty_secret_is_authenticated_as_public(
     client: httpx2.AsyncClient, ephemeral: InMemoryEphemeralStore
 ) -> None:
     await _issue_code(ephemeral)
 
     response = await client.post(_TOKEN, data=_form(client_id=None), headers=_basic("c1", ""))
 
+    assert response.status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_confidential_client_sending_basic_id_with_empty_secret_fails_with_invalid_client(
+    client: httpx2.AsyncClient, ephemeral: InMemoryEphemeralStore
+) -> None:
+    await _issue_code(ephemeral, client_id="conf")
+
+    response = await client.post(_TOKEN, data=_form(client_id=None), headers=_basic("conf", ""))
+
     _assert_error(response, 401, "invalid_client")
-    assert response.headers["www-authenticate"] == 'Basic realm="https://auth.example.com"'
 
 
 @pytest.mark.integration

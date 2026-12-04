@@ -38,7 +38,7 @@ from fastapi_oauth_server.crypto import (
     verify_pkce_s256,
 )
 from fastapi_oauth_server.models import utc_now
-from fastapi_oauth_server.tokens import MAX_ACCESS_TOKEN_BYTES
+from fastapi_oauth_server.tokens import _INTEGER_CLAIMS, _STRING_CLAIMS, MAX_ACCESS_TOKEN_BYTES
 
 HS_SECRET = "s" * 32
 CLAIMS: dict[str, object] = {"iss": "https://issuer.test", "sub": "user-1", "aud": "https://rs.test", "exp": 2000000000}
@@ -127,6 +127,17 @@ def test_key_algorithm_selects_by_key_type(rsa_key: rsa.RSAPrivateKey) -> None:
     assert key_algorithm(rsa_key) == "RS256"
     assert key_algorithm(_pem(rsa_key)) == "RS256"
     assert key_algorithm(_pem(rsa_key).encode()) == "RS256"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("label", ["PUBLIC KEY", "CERTIFICATE", "RSA PUBLIC KEY"])
+def test_load_signing_key_refuses_pem_text_that_is_not_a_private_key(label: str) -> None:
+    pem = f"-----BEGIN {label}-----\n" + "A" * 64 + f"\n-----END {label}-----\n"
+
+    for key in (pem, pem.encode(), "  \n" + pem):
+        with pytest.raises(ValueError, match="not a loadable RSA private key") as raised:
+            load_signing_key(key)
+        assert "AAAA" not in str(raised.value)
 
 
 @pytest.mark.unit
@@ -453,10 +464,11 @@ async def test_verify_access_token_returns_none_for_wrong_claim(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_verify_access_token_returns_none_for_missing_claim(hs_harness: _Harness) -> None:
+@pytest.mark.parametrize("claim", [*_STRING_CLAIMS, *_INTEGER_CLAIMS])
+async def test_verify_access_token_returns_none_for_missing_claim(hs_harness: _Harness, claim: str) -> None:
     claims = decode_jwt(await hs_harness.access_token(), load_signing_key(HS_SECRET))
     assert claims is not None
-    del claims["grant_id"]
+    del claims[claim]
 
     token = encode_jwt(claims, load_signing_key(HS_SECRET))
 

@@ -23,6 +23,7 @@ ACCESS_TOKEN_TYP = "at+jwt"
 HS256_MIN_KEY_BYTES = 32
 RSA_MIN_KEY_BITS = 2048
 
+_PEM_ARMOR_RE = re.compile(r"-----BEGIN ")
 _PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _B64URL_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-]*")
 _CODE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -194,6 +195,8 @@ def load_signing_key(key: "SigningKey") -> LoadedKey:
     """
     algorithm = key_algorithm(key)
     if algorithm == HS256 and isinstance(key, str | bytes):
+        if _PEM_ARMOR_RE.match((key.decode("utf-8", errors="replace") if isinstance(key, bytes) else key).lstrip()):
+            raise ValueError("signing key is PEM text but not a loadable RSA private key")
         return LoadedKey(algorithm, _secret_bytes(key), None, None, None)
     private_key = _load_private_key(key)
     public_key = private_key.public_key()

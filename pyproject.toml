@@ -74,10 +74,12 @@ addopts = """
     --cov-report=xml:coverage/coverage.xml
     --cov-fail-under=80
     --junitxml=reports/junit.xml
+    -m "not perf"
 """
 markers = [
     "unit: Unit tests",
     "integration: Integration tests",
+    "perf: Wall-clock latency gates, excluded by default; run with `pytest -m perf`",
 ]
 
 [tool.ruff]

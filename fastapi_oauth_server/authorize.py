@@ -44,6 +44,7 @@ from fastapi_oauth_server.stores import MIN_EPHEMERAL_TTL, binding_key, code_key
 logger = logging.getLogger(__name__)
 
 _MAX_WARNED_SCOPES = 1000
+_MAX_STATE_LENGTH = 512
 _RESERVED_HOOK_NAMES = frozenset(
     {
         "iss",
@@ -406,6 +407,9 @@ async def _validate_request(
         raise _RedirectableError(ErrorCode.INVALID_REQUEST)
     if _first(params, "response_type") not in SUPPORTED_RESPONSE_TYPES:
         raise _RedirectableError(ErrorCode.UNSUPPORTED_RESPONSE_TYPE)
+    state = _first(params, "state")
+    if state is not None and len(state) > _MAX_STATE_LENGTH:
+        raise _RedirectableError(ErrorCode.INVALID_REQUEST)
     code_challenge = _first(params, "code_challenge")
     if (
         code_challenge is None
@@ -419,7 +423,7 @@ async def _validate_request(
     return PendingAuthorization(
         client_id=client.client_id,
         redirect_uri=requested_uri,
-        state=_first(params, "state"),
+        state=state,
         code_challenge=code_challenge,
         scopes=scopes,
         resource=_select_resource(settings, _first(params, "resource")),

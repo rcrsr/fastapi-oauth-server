@@ -50,6 +50,8 @@ def test_validate_redirect_uri_accepts_allowed_uris(uri: str) -> None:
         "https://app.example.com/cb?err%6Fr_description=x",
         "https://app.example.com/cb?code",
         "https://app.example.com/c b",
+        "https://app.example.com\\@evil.example.com/cb",
+        "https://app.example.com/cb\\x",
         "https://app.example.com/cb\x00",
         "https://app.example.com/cb\t",
         "https://app.example.com/cb\u00a0",
@@ -135,6 +137,14 @@ def test_redirect_uri_matches_still_compares_host_path_and_query_on_loopback() -
 )
 def test_redirect_uri_matches_refuses_loopback_uri_with_fragment(requested: str) -> None:
     assert not redirect_uri_matches(requested, ["http://localhost:8080/cb"])
+    assert not redirect_uri_matches("http://localhost:8080/cb", [requested])
+
+
+@pytest.mark.unit
+def test_redirect_uri_matches_refuses_loopback_uri_with_backslash() -> None:
+    requested = "http://localhost:9090\\@evil.example.com/cb"
+
+    assert not redirect_uri_matches(requested, ["http://localhost:8080\\@evil.example.com/cb"])
     assert not redirect_uri_matches("http://localhost:8080/cb", [requested])
 
 

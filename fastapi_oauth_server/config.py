@@ -337,8 +337,8 @@ def _endpoint_routes(base: str, dynamic_registration: bool, algorithm: str) -> t
 def _url_problem(name: str, value: object, *, allow_query: bool = False) -> str | None:
     if not isinstance(value, str) or not value:
         return f"{name} must be a URL string"
-    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
-        return f"{name} must not contain whitespace or control characters"
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F or char == "\\" for char in value):
+        return f"{name} must not contain whitespace, control characters, or backslashes"
     try:
         parts = urlsplit(value)
         _ = parts.port  # raises ValueError for a non-numeric or out-of-range port

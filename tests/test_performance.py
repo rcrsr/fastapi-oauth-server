@@ -130,6 +130,7 @@ async def _prepare_codes(
     return await _run_concurrently([job(user) for user in users])
 
 
+@pytest.mark.perf
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registration", ["preregistered", "dynamic"])
@@ -178,6 +179,7 @@ async def test_token_endpoint_p95_latency_is_under_200_ms_over_500_requests(
     assert p95 < _TOKEN_P95_LIMIT_SECONDS, f"token endpoint p95 was {p95 * 1000:.2f} ms, limit 200 ms"
 
 
+@pytest.mark.perf
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_verify_access_token_p95_latency_is_under_5_ms_over_10000_calls(

@@ -284,6 +284,27 @@ async def test_authorize_redirect_omits_state_when_state_is_duplicated(client: h
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_authorize_redirects_invalid_request_for_state_over_the_length_cap(
+    client: httpx2.AsyncClient, ephemeral: _TrackingEphemeralStore
+) -> None:
+    response = await client.get(_AUTHORIZE, params=_query(state="s" * 513))
+
+    assert response.status_code == 302
+    assert parse_qs(urlsplit(response.headers["location"]).query)["error"] == ["invalid_request"]
+    assert _pending_keys(ephemeral) == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_accepts_state_at_the_length_cap(client: httpx2.AsyncClient) -> None:
+    response = await client.get(_AUTHORIZE, params=_query(state="s" * 512))
+
+    assert response.status_code == 302
+    assert "error" not in parse_qs(urlsplit(response.headers["location"]).query)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_authorize_redirect_without_state_carries_no_state(client: httpx2.AsyncClient) -> None:
     response = await client.get(_AUTHORIZE, params=_query(state=None, response_type="token"))
 
@@ -1562,10 +1583,14 @@ async def test_decision_redirect_is_identical_under_forged_host_headers(
     assert urlsplit(plain_start.headers["location"]).netloc == urlsplit(forged_start.headers["location"]).netloc
     assert plain.json() == spoofed.json()
     assert plain.json()["redirect_url"].startswith(f"{_REDIRECT}?")
-    approved_plain = await _decide(
-        multi_user, await _bound_request(multi_user, headers={"x-user": "u1"}), headers={"x-user": "u1"}
+    approved_request = _request_id(
+        await multi_user.get(_AUTHORIZE, params=_query(), headers={"x-user": "u1", **forged})
     )
-    assert parse_qs(urlsplit(approved_plain.json()["redirect_url"]).query)["iss"] == [_ISSUER]
+    await multi_user.get(f"{_DETAILS}{approved_request}", headers={"x-user": "u1", **forged})
+    approved = await _decide(multi_user, approved_request, headers={"x-user": "u1", **forged})
+    approved_url = approved.json()["redirect_url"]
+    assert approved_url.startswith(f"{_REDIRECT}?")
+    assert parse_qs(urlsplit(approved_url).query)["iss"] == [_ISSUER]
 
 
 @pytest.mark.integration

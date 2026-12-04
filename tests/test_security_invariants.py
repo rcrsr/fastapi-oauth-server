@@ -226,9 +226,12 @@ class _SpyClientStore(InMemoryClientStore):
         super().__init__()
         self.secret_checks: list[tuple[str, str, bool]] = []
         self.created: list[ClientRecord] = []
+        self.secrets_passed: dict[str, str] = {}
 
     async def create_client(self, client: ClientRecord, secret: str | None) -> None:
         self.created.append(client)
+        if secret is not None:
+            self.secrets_passed[client.client_id] = secret
         await super().create_client(client, secret)
 
     async def verify_client_secret(self, client_id: str, secret: str) -> bool:
@@ -511,11 +514,18 @@ async def test_store_values_never_hold_tokens_secrets_codes_or_the_signing_key(
     found["signing key"] = _SIGNING_KEY
     credentials = {name: value for name, value in found.items() if "marker" not in name and "registration" not in name}
 
-    stored = repr([env.clients.created, env.grants.grants, env.grants.refresh_records, env.ephemeral.written])
+    secret_hashes = env.clients._secret_hashes
+    stored = repr(
+        [env.clients.created, secret_hashes, env.grants.grants, env.grants.refresh_records, env.ephemeral.written]
+    )
 
     assert any(key.startswith("code:") for key, _ in env.ephemeral.written)
     assert env.clients.created
     assert env.grants.refresh_records
+    assert credentials["dynamic client secret"] in env.clients.secrets_passed.values()
+    assert secret_hashes["conf"] == hash_token(_CLIENT_SECRET)
+    for client_id, secret in env.clients.secrets_passed.items():
+        assert secret_hashes[client_id] == hash_token(secret)
     assert [name for name, value in credentials.items() if value in stored] == []
 
 
@@ -834,6 +844,8 @@ async def test_token_and_secret_hashes_equal_unkeyed_sha256(
 
         refresh_hash = hashlib.sha256(str(tokens["refresh_token"]).encode()).hexdigest()
         assert await env.clients.verify_client_secret("conf", _CLIENT_SECRET)
+        assert env.clients._secret_hashes["conf"] == hashlib.sha256(_CLIENT_SECRET.encode()).hexdigest()
+        assert code_key(code) in [key for key, _ in env.ephemeral.written]
         assert refresh_hash in [record.token_hash for record in env.grants.refresh_records]
         assert hash_token(code) == hashlib.sha256(code.encode()).hexdigest()
         assert code_key(code) == f"code:{hashlib.sha256(code.encode()).hexdigest()}"

@@ -696,11 +696,12 @@ async def test_accept_loopback_redirect_on_any_port_and_refuse_other_port_change
     url = await _decision_url(http, client_id="loop", redirect_uri=requested)
     code, verifier = await issue_code(http, "loop", redirect_uri=requested)
     exchanged = await exchange_code(http, code, verifier, "loop", redirect_uri=requested)
-    other_port = await http.get(_AUTHORIZE, params=_authorize_params(redirect_uri="https://app.example.com:9090/cb"))
 
     assert url.startswith(f"{requested}?")
     assert exchanged.status_code == 200
-    _assert_error_page(other_port, ErrorCode.INVALID_REDIRECT_URI)
+    for refused in ("http://127.0.0.1:9090/other", "http://localhost:9090/cb", "https://127.0.0.1:9090/cb"):
+        response = await http.get(_AUTHORIZE, params=_authorize_params(client_id="loop", redirect_uri=refused))
+        _assert_error_page(response, ErrorCode.INVALID_REDIRECT_URI)
 
 
 @pytest.mark.integration
