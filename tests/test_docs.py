@@ -236,8 +236,8 @@ def test_protocol_page_names_the_protocol_revision() -> None:
     protocol = _read("docs/protocol.md")
 
     assert "2026-07-28" in protocol
-    assert "draft **-00**" in protocol
-    assert "**-03**" in protocol
+    assert "draft **-03** (`draft-ietf-oauth-client-id-metadata-document-03`)" in protocol
+    assert "draft **-00**" not in protocol
 
 
 @pytest.mark.unit

@@ -2,7 +2,7 @@
 
 Endpoints, wire formats, error codes, and metadata fields of the authorization server. For configuration, see the [guide](guide.md).
 
-The server follows OAuth 2.1 and the MCP authorization specification revision **2026-07-28**. Client identification through metadata documents follows the OAuth Client ID Metadata Document draft **-00**, with the hardening of draft **-03** described under [Client metadata documents](#client-metadata-documents).
+The server follows OAuth 2.1 and the MCP authorization specification revision **2026-07-28**. Client identification through metadata documents follows the OAuth Client ID Metadata Document draft **-03** (`draft-ietf-oauth-client-id-metadata-document-03`); the points where the server departs from a recommendation of that draft are listed under [Client metadata documents](#client-metadata-documents).
 
 Endpoint paths below assume an issuer with no path. With an issuer such as `https://example.com/auth`, every `/oauth/...` path gains the `/auth` prefix and the well-known paths append `/auth`.
 
@@ -95,6 +95,8 @@ Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their
 
 `POST /oauth/register` requires `Content-Type: application/json` (any other media type is `invalid_client_metadata`) and takes a JSON object of RFC 7591 client metadata: `redirect_uris` (required), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types`, `application_type` (`web` or `native`), `logo_uri`, and `client_uri`. It refuses `jwks` and `jwks_uri`, and it never stores a requested `scope`. The 201 response returns `client_id`, `client_id_issued_at`, the accepted metadata, and, for secret-holding methods, `client_secret` with `client_secret_expires_at` of 0. A client that never completes a code exchange expires after 24 hours by default.
 
+A registration whose `grant_types` lacks `authorization_code` is refused with `invalid_client_metadata`.
+
 ## Error codes
 
 Errors from JSON endpoints use the body `{"error": "<code>", "error_description": "<fixed text>"}`. The description is fixed per code; it never carries request values or exception text.
@@ -140,28 +142,38 @@ Every URL derives from the configured issuer, never from request headers.
 
 ## Client metadata documents
 
-With `client_metadata` set, a client identifier that is an HTTPS URL names a JSON document that describes the client. The sections below separate what the draft requires from what this server adds. The draft text was checked at -03 (the -00 draft is the base).
+With `client_metadata` set, a client identifier that is an HTTPS URL names a JSON document that describes the client. Each point below was checked against the text of draft -03. The lists separate what the draft requires, where the server departs from a draft recommendation, and what the server adds beyond the draft.
 
 Draft requirements and recommendations the server follows:
 
-- The URL is HTTPS with no userinfo, no fragment, no dot segments, and a path other than `/`.
-- `client_id` in the document equals the URL by simple string comparison.
-- The document is served with status 200; every other status is an error, and redirects are not followed.
-- The document holds no `client_secret` or `client_secret_expires_at` member, and no shared-secret authentication method.
-- The document holds no private keys.
-- The document does not hold both `jwks` and `jwks_uri`.
-- The server intersects the document's `grant_types` and `response_types` with the values it supports and refuses the client with `invalid_client` when the result is empty. Not yet enforced by this library.
-- A fetch is refused when the host resolves to a special-use address (RFC 6890).
-- The size read is bounded (the draft recommends 5 KiB).
-- Invalid documents and errors are never cached. A failure at the token endpoint returns `invalid_client`, and the authorization request is not redirected to the client.
-- Cache duration follows `Cache-Control` and is capped.
+- The URL is HTTPS with no userinfo, no fragment, no dot segments, and a path other than `/` (§3).
+- `client_id` in the document equals the URL by simple string comparison (§3, §4).
+- The document is served with status 200; every other status is an error, and redirects are not followed (§6).
+- The document holds no `client_secret` or `client_secret_expires_at` member, and neither `token_endpoint_auth_method` nor `token_endpoint_auth_methods_supported` names a shared-secret method such as `client_secret_post`, `client_secret_basic`, or `client_secret_jwt` (§4.1).
+- The document holds no private keys, and does not hold both `jwks` and `jwks_uri` (§4.1).
+- The server reads `token_endpoint_auth_methods_supported`. When the document declares both properties, `token_endpoint_auth_method` must appear in the list. When it declares neither, the method is `none`; an absent `token_endpoint_auth_method` is never read as `client_secret_basic`. A list without a method the server supports for document clients (`none` only) refuses the client with `invalid_client` (§5).
+- The server intersects the document's `grant_types` and `response_types` with the values it supports (`authorization_code` and `refresh_token`; `code`) and refuses the client with `invalid_client` when either intersection is empty. When the document declares `grant_types`, the client may use only the grant types in the intersection (§6).
+- A refused or unreachable document fails the authorization request on an error page and never redirects to the client. At the token and revocation endpoints it fails with `invalid_client`, for transient failures too; the draft allows status 503 in that case (§6.1).
+- Invalid documents and errors are never cached (§6.2).
+- Caching follows the `Cache-Control` header (`max-age`, `no-store`, `no-cache`), and the effective duration is capped (§6.2).
+- The size read is bounded; the draft recommends 5 kilobytes (§10.11).
+- A fetch is refused when the host resolves to a special-use address (RFC 6890) (§10.7).
+- The server metadata includes `client_id_metadata_document_supported` when documents are on (§8).
 
-Hardening this server adds beyond the draft (the draft permits one of `jwks` or `jwks_uri`, and other authentication methods; this server permits neither member):
+Where the server departs from a draft recommendation:
+
+- A URL with a query component is accepted and fetched with its query; the draft says the URL should not contain one (§3).
+- A response without `Cache-Control`, or without a positive `max-age`, is not cached; the draft recommends a minimum cache duration when none is indicated (§6.2). Only `Cache-Control` is read; an `Expires` header is ignored.
+- Once a cached copy has expired, a failed refetch refuses the client instead of falling back to the expired copy; the draft says transient failures should not discard previously cached valid metadata (§6.1).
+
+Beyond the draft, this server adds the following (the draft permits one of `jwks` or `jwks_uri`, and authentication methods other than `none`; this server permits neither):
 
 - `client_name` must be a non-empty string and `redirect_uris` must be valid.
 - The document may hold no `jwks` or `jwks_uri` member, and its authentication method is `none`.
+- `grant_types`, `response_types`, and `token_endpoint_auth_methods_supported` must be JSON arrays when present. The draft sets no rule for an absent `grant_types` or `response_types`, and the server accepts both. A document without `grant_types` gets both supported grant types, `authorization_code` and `refresh_token`, which is the dynamic-registration default; the server does not apply the RFC 7591 default of `["authorization_code"]`. A document without `response_types` uses `code`, the only response type the server supports.
+- A declared `grant_types` whose intersection lacks `authorization_code` is refused with `invalid_client`. Every client obtains its first tokens through the authorization code flow, so a client limited to `refresh_token` could never exchange a code. The draft requires only a non-empty intersection (§6).
 - The host is resolved first and refused unless every address is globally routable; the connection goes to the vetted address with the hostname as `Host` and TLS server name.
 - The response must not be content-encoded and is at most 5120 bytes; the whole fetch lasts at most 5 seconds.
-- A valid document is cached for its `Cache-Control` `max-age`, at most 24 hours, and never when the header is `no-store`, `no-cache`, or absent.
+- A valid document is cached for its `Cache-Control` `max-age`, at most 24 hours, and never when the header carries `no-store` or `no-cache`.
 
 A refused document returns `invalid_client` with the fixed description; the reason is logged without the body.

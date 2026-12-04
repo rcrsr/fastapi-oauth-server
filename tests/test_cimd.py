@@ -23,7 +23,7 @@ from fastapi_oauth_server.cimd import (
     resolve_client,
 )
 from fastapi_oauth_server.config import ClientMetadataConfig, ServerSettings, validate_config
-from fastapi_oauth_server.constants import AuthMethod, ErrorCode
+from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import encode_jwt
 from fastapi_oauth_server.errors import OAuthError
 from fastapi_oauth_server.models import CachedClientMetadata, ClientRecord, serialize_record, utc_now
@@ -974,6 +974,10 @@ def _serve_missing_redirect_uris(remote: _Remote) -> None:
     remote.body = json.dumps({"client_id": _URL}).encode()
 
 
+def _serve_refresh_only_grant_types(remote: _Remote) -> None:
+    remote.body = json.dumps(_document(grant_types=["refresh_token"])).encode()
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -985,6 +989,7 @@ def _serve_missing_redirect_uris(remote: _Remote) -> None:
         _serve_private_address,
         _serve_oversized_body,
         _serve_missing_redirect_uris,
+        _serve_refresh_only_grant_types,
     ],
 )
 async def test_authorize_document_failure_renders_page_without_redirect_and_caches_nothing(
@@ -1351,3 +1356,171 @@ async def test_verify_access_token_rejects_url_client_when_documents_disabled_an
 
     assert claims is None
     assert remote.requests == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("document", "reason"),
+    [
+        pytest.param(
+            _document(grant_types=["client_credentials"]), "grant_types has no supported value", id="grant-unsupported"
+        ),
+        pytest.param(_document(grant_types=[]), "grant_types has no supported value", id="grant-empty"),
+        pytest.param(
+            _document(grant_types=["refresh_token"]), "grant_types lacks authorization_code", id="grant-refresh-only"
+        ),
+        pytest.param(
+            _document(grant_types=["refresh_token", "client_credentials"]),
+            "grant_types lacks authorization_code",
+            id="grant-refresh-and-unsupported",
+        ),
+        pytest.param(_document(grant_types="authorization_code"), "grant_types is not an array", id="grant-string"),
+        pytest.param(
+            _document(response_types=["token"]), "response_types has no supported value", id="response-unsupported"
+        ),
+        pytest.param(_document(response_types=[]), "response_types has no supported value", id="response-empty"),
+        pytest.param(_document(response_types="code"), "response_types is not an array", id="response-string"),
+        pytest.param(
+            _document(token_endpoint_auth_methods_supported=["client_secret_basic"]),
+            "token_endpoint_auth_methods_supported names a shared-secret method",
+            id="methods-basic",
+        ),
+        pytest.param(
+            _document(token_endpoint_auth_methods_supported=["none", "client_secret_post"]),
+            "token_endpoint_auth_methods_supported names a shared-secret method",
+            id="methods-none-and-post",
+        ),
+        pytest.param(
+            _document(token_endpoint_auth_methods_supported=["client_secret_jwt"]),
+            "token_endpoint_auth_methods_supported names a shared-secret method",
+            id="methods-jwt-secret",
+        ),
+        pytest.param(
+            _document(token_endpoint_auth_methods_supported=["private_key_jwt"]),
+            "token_endpoint_auth_methods_supported lacks none",
+            id="methods-lack-none",
+        ),
+        pytest.param(
+            _document(token_endpoint_auth_methods_supported="none"),
+            "token_endpoint_auth_methods_supported is not an array",
+            id="methods-string",
+        ),
+        pytest.param(
+            _document(token_endpoint_auth_method="private_key_jwt", token_endpoint_auth_methods_supported=["none"]),
+            "token_endpoint_auth_method is not in token_endpoint_auth_methods_supported",
+            id="method-not-in-list",
+        ),
+        pytest.param(
+            _document(
+                token_endpoint_auth_method="private_key_jwt",
+                token_endpoint_auth_methods_supported=["none", "private_key_jwt"],
+            ),
+            "auth method is not none",
+            id="method-private-key-jwt",
+        ),
+    ],
+)
+async def test_fetch_client_document_refuses_unsupported_grant_or_response_types(
+    remote: _Remote,
+    config: ClientMetadataConfig,
+    cache: InMemoryEphemeralStore,
+    caplog: pytest.LogCaptureFixture,
+    document: dict[str, object],
+    reason: str,
+) -> None:
+    remote.serve(document)
+    remote.headers = {"Cache-Control": "max-age=300"}
+    caplog.set_level(logging.WARNING, logger="fastapi_oauth_server.cimd")
+
+    error = await _refusal(config, cache)
+
+    assert error.code == ErrorCode.INVALID_CLIENT
+    assert await cache.get(cimd._cache_key(_URL)) is None
+    assert any(reason in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_keeps_only_supported_grant_types(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore
+) -> None:
+    remote.serve(
+        _document(grant_types=["authorization_code", "client_credentials", 5], response_types=["code", "token"])
+    )
+
+    record = await fetch_client_document(_URL, config, cache)
+
+    assert record.grant_types == [GrantType.AUTHORIZATION_CODE]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(_document(token_endpoint_auth_methods_supported=["none"]), id="methods-none-method-absent"),
+        pytest.param(
+            _document(
+                token_endpoint_auth_method="none", token_endpoint_auth_methods_supported=["none", "private_key_jwt"]
+            ),
+            id="method-none-in-list",
+        ),
+    ],
+)
+async def test_fetch_client_document_accepts_public_auth_method_declarations(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, document: dict[str, object]
+) -> None:
+    remote.serve(document)
+
+    record = await fetch_client_document(_URL, config, cache)
+
+    assert record.token_endpoint_auth_method == AuthMethod.NONE
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_defaults_grant_types_when_absent(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore
+) -> None:
+    record = await fetch_client_document(_URL, config, cache)
+
+    assert record.grant_types == [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_exchange_code_for_document_client_without_refresh_grant_omits_refresh_token(
+    remote: _Remote,
+    document_server: OAuthServer,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> None:
+    remote.serve(_document(grant_types=["authorization_code"], redirect_uris=[_DOC_REDIRECT]))
+    app = FastAPI()
+    app.include_router(document_server.router)
+    http = make_client(app)
+    code, verifier = await issue_code(http, _URL, redirect_uri=_DOC_REDIRECT)
+
+    response = await exchange_code(http, code, verifier, _URL, redirect_uri=_DOC_REDIRECT)
+
+    assert response.status_code == 200, response.text
+    assert "refresh_token" not in response.json()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_refuses_cached_document_with_unsupported_grant_types(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    bad = _document(grant_types=["client_credentials"])
+    remote.serve(bad)
+    seeded = CachedClientMetadata(document=bad, expires_at=utc_now() + timedelta(seconds=60))
+    await cache.set(cimd._cache_key(_URL), serialize_record(seeded), timedelta(seconds=60))
+    caplog.set_level(logging.WARNING, logger="fastapi_oauth_server.cimd")
+
+    error = await _refusal(config, cache)
+
+    assert error.code == ErrorCode.INVALID_CLIENT
+    assert any("no longer valid" in r.getMessage() for r in caplog.records)

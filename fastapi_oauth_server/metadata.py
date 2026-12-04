@@ -1,7 +1,7 @@
 """Authorization server metadata document, derived from validated settings."""
 
 from fastapi_oauth_server.config import ServerSettings
-from fastapi_oauth_server.constants import AuthMethod, GrantType
+from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, AuthMethod, GrantType
 
 
 def build_metadata(settings: ServerSettings) -> dict[str, object]:
@@ -23,7 +23,7 @@ def build_metadata(settings: ServerSettings) -> dict[str, object]:
         "authorization_endpoint": settings.authorize_url,
         "token_endpoint": settings.token_url,
         "revocation_endpoint": settings.revoke_url,
-        "response_types_supported": ["code"],
+        "response_types_supported": list(SUPPORTED_RESPONSE_TYPES),
         "response_modes_supported": ["query"],
         "grant_types_supported": [GrantType.AUTHORIZATION_CODE.value, GrantType.REFRESH_TOKEN.value],
         "token_endpoint_auth_methods_supported": auth_methods,

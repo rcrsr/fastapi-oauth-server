@@ -1,20 +1,29 @@
 """Dynamic client registration: the `POST /register` handler."""
 
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import Annotated, Literal, Self
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
 
 from fastapi_oauth_server.config import ServerSettings
-from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
+from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import generate_id, generate_token
 from fastapi_oauth_server.errors import OAuthError, call_bool_hook, read_bounded_body, require_json_content_type
 from fastapi_oauth_server.models import ClientRecord, is_https_url
 from fastapi_oauth_server.redirects import validate_registered_redirect_uris
 
 _SECRET_METHODS = frozenset({AuthMethod.CLIENT_SECRET_POST, AuthMethod.CLIENT_SECRET_BASIC})
+
+
+def _check_response_type(value: str) -> str:
+    if value not in SUPPORTED_RESPONSE_TYPES:
+        raise ValueError("unsupported response type")
+    return value
+
+
+_ResponseType = Annotated[StrictStr, AfterValidator(_check_response_type)]
 
 
 class _RegistrationRequest(BaseModel):
@@ -32,12 +41,18 @@ class _RegistrationRequest(BaseModel):
     grant_types: list[GrantType] = Field(
         default_factory=lambda: [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN], min_length=1
     )
-    response_types: list[Literal["code"]] = Field(default=["code"], min_length=1)
+    response_types: list[_ResponseType] = Field(default_factory=lambda: list(SUPPORTED_RESPONSE_TYPES), min_length=1)
     application_type: Literal["web", "native"] | None = None
     logo_uri: str | None = None
     client_uri: str | None = None
     jwks: object = None
     jwks_uri: object = None
+
+    @model_validator(mode="after")
+    def _require_authorization_code_grant(self) -> Self:
+        if GrantType.AUTHORIZATION_CODE not in self.grant_types:
+            raise ValueError("grant_types must include authorization_code")
+        return self
 
 
 def build_register_handler(settings: ServerSettings) -> Callable[[Request], Awaitable[Response]]:
@@ -101,7 +116,7 @@ def _response_body(record: ClientRecord, secret: str | None) -> dict[str, object
         "redirect_uris": record.redirect_uris,
         "token_endpoint_auth_method": record.token_endpoint_auth_method.value,
         "grant_types": [grant.value for grant in record.grant_types],
-        "response_types": ["code"],
+        "response_types": list(SUPPORTED_RESPONSE_TYPES),
     }
     if secret is not None:
         body["client_secret"] = secret

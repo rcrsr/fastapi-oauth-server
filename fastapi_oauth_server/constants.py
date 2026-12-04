@@ -5,6 +5,9 @@ from enum import StrEnum
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 """Hosts where plain HTTP is allowed for the issuer and for redirect URIs."""
 
+SUPPORTED_RESPONSE_TYPES = ("code",)
+"""Response types the authorize endpoint supports, in the order the server prefers them."""
+
 
 class GrantType(StrEnum):
     """OAuth grant types the server supports."""

@@ -22,7 +22,7 @@ from pydantic import ValidationError
 
 from fastapi_oauth_server import models
 from fastapi_oauth_server.config import ClientMetadataConfig, MetadataResponse, ServerSettings
-from fastapi_oauth_server.constants import AuthMethod, ErrorCode
+from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import hash_token
 from fastapi_oauth_server.errors import OAuthError
 from fastapi_oauth_server.models import CachedClientMetadata, ClientRecord, is_https_url, parse_record, serialize_record
@@ -39,6 +39,9 @@ _CACHE_KEY_PREFIX = "cimd:"
 _DEFAULT_HTTPS_PORT = 443
 _URL_SCHEMES = ("https://", "http://")
 _FORBIDDEN_MEMBERS = ("client_secret", "client_secret_expires_at", "jwks", "jwks_uri")
+_SHARED_SECRET_METHODS = frozenset(
+    {AuthMethod.CLIENT_SECRET_POST.value, AuthMethod.CLIENT_SECRET_BASIC.value, "client_secret_jwt"}
+)
 _NOT_CACHEABLE = frozenset({"no-store", "no-cache"})
 
 _BLOCKED_NETWORKS = tuple(
@@ -343,6 +346,26 @@ def _validate_response(url: str, response: MetadataResponse, max_bytes: int) -> 
     return _build_record(url, document), document
 
 
+def _check_public_auth_method(document: dict[str, object]) -> None:
+    """Refuse documents that declare any token endpoint authentication other than none.
+
+    An absent ``token_endpoint_auth_method`` is read as ``none``, never as a shared-secret default.
+    """
+    supported = document.get("token_endpoint_auth_methods_supported")
+    if "token_endpoint_auth_methods_supported" in document:
+        if not isinstance(supported, list):
+            raise _DocumentError("token_endpoint_auth_methods_supported is not an array")
+        if _SHARED_SECRET_METHODS.intersection(m for m in supported if isinstance(m, str)):
+            raise _DocumentError("token_endpoint_auth_methods_supported names a shared-secret method")
+        if AuthMethod.NONE.value not in supported:
+            raise _DocumentError("token_endpoint_auth_methods_supported lacks none")
+    method = document.get("token_endpoint_auth_method")
+    if isinstance(supported, list) and method is not None and method not in supported:
+        raise _DocumentError("token_endpoint_auth_method is not in token_endpoint_auth_methods_supported")
+    if document.get("token_endpoint_auth_method", AuthMethod.NONE.value) != AuthMethod.NONE.value:
+        raise _DocumentError("auth method is not none")
+
+
 def _build_record(url: str, document: dict[str, object]) -> ClientRecord:
     if document.get("client_id") != url:
         raise _DocumentError("client_id differs from the document URL")
@@ -353,8 +376,9 @@ def _build_record(url: str, document: dict[str, object]) -> ClientRecord:
         raise _DocumentError("redirect_uris is missing")
     if any(member in document for member in _FORBIDDEN_MEMBERS):
         raise _DocumentError("document declares a secret or key member")
-    if document.get("token_endpoint_auth_method", AuthMethod.NONE.value) != AuthMethod.NONE.value:
-        raise _DocumentError("auth method is not none")
+    grant_types = _document_grant_types(document)
+    _supported_members(document, "response_types", SUPPORTED_RESPONSE_TYPES)
+    _check_public_auth_method(document)
     try:
         redirect_uris = validate_registered_redirect_uris(document["redirect_uris"])
     except OAuthError:
@@ -365,6 +389,7 @@ def _build_record(url: str, document: dict[str, object]) -> ClientRecord:
             client_name=name,
             redirect_uris=redirect_uris,
             token_endpoint_auth_method=AuthMethod.NONE,
+            grant_types=grant_types,
             scope=None,
             application_type=_optional_application_type(document),
             logo_uri=_optional_https_url(document.get("logo_uri")),
@@ -373,6 +398,40 @@ def _build_record(url: str, document: dict[str, object]) -> ClientRecord:
         )
     except ValidationError:
         raise _DocumentError("record is invalid") from None
+
+
+def _document_grant_types(document: dict[str, object]) -> list[GrantType]:
+    """Return the grant types a document may use, defaulting to every supported grant.
+
+    Raises:
+        _DocumentError: When the member is malformed or omits authorization_code.
+    """
+    declared = _supported_members(document, "grant_types", tuple(GrantType))
+    if declared is None:
+        return list(GrantType)
+    grants = [GrantType(value) for value in declared]
+    if GrantType.AUTHORIZATION_CODE not in grants:
+        raise _DocumentError("grant_types lacks authorization_code")
+    return grants
+
+
+def _supported_members(document: dict[str, object], member: str, supported: tuple[str, ...]) -> list[str] | None:
+    """Return the declared entries of `member` that the server supports, in the server's order.
+
+    Returns None when the member is absent. Non-string entries are dropped.
+
+    Raises:
+        _DocumentError: When the member is not an array or declares no supported entry.
+    """
+    if member not in document:
+        return None
+    declared = document[member]
+    if not isinstance(declared, list):
+        raise _DocumentError(f"{member} is not an array")
+    kept = [value for value in supported if value in declared]
+    if not kept:
+        raise _DocumentError(f"{member} has no supported value")
+    return kept
 
 
 def _optional_application_type(document: dict[str, object]) -> Literal["web", "native"] | None:

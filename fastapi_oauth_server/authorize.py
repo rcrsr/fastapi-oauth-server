@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, TypeAdapter, 
 
 from fastapi_oauth_server import cimd, models
 from fastapi_oauth_server.config import NormalizeScopeHook, ServerSettings
-from fastapi_oauth_server.constants import ErrorCode
+from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, ErrorCode
 from fastapi_oauth_server.crypto import generate_id, generate_token, is_valid_code_challenge
 from fastapi_oauth_server.errors import OAuthError, call_hook, read_bounded_body, require_json_content_type
 from fastapi_oauth_server.models import (
@@ -404,7 +404,7 @@ async def _validate_request(
     """Run the stage-2 checks and build the pending request."""
     if any(len(params.get(name, [])) > 1 for name in _STAGE_TWO_PARAMS):
         raise _RedirectableError(ErrorCode.INVALID_REQUEST)
-    if _first(params, "response_type") != "code":
+    if _first(params, "response_type") not in SUPPORTED_RESPONSE_TYPES:
         raise _RedirectableError(ErrorCode.UNSUPPORTED_RESPONSE_TYPE)
     code_challenge = _first(params, "code_challenge")
     if (

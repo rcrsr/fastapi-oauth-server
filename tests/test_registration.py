@@ -236,6 +236,9 @@ async def test_register_client_refuses_eleven_redirect_uris(client: httpx2.Async
         {"grant_types": ["implicit"]},
         {"grant_types": []},
         {"response_types": ["token"]},
+        {"response_types": ["code", "token"]},
+        {"response_types": []},
+        {"grant_types": ["refresh_token"]},
         {"token_endpoint_auth_method": "private_key_jwt"},
         {"jwks": {"keys": []}},
         {"jwks_uri": "https://app.example.com/jwks.json"},
@@ -251,6 +254,15 @@ async def test_register_client_refuses_invalid_metadata(
     response = await client.post(_REGISTER, json=_body(**overrides))
 
     _assert_refused(response, "invalid_client_metadata", store)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_client_accepts_explicit_code_response_type(client: httpx2.AsyncClient) -> None:
+    response = await client.post(_REGISTER, json=_body(response_types=["code"]))
+
+    assert response.status_code == 201
+    assert response.json()["response_types"] == ["code"]
 
 
 @pytest.mark.integration
