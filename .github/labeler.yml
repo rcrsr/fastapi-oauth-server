@@ -1,0 +1,74 @@
+# =============================================================================
+# THE FASTAPI-OAUTH-SERVER ISSUE TAXONOMY, in one place. Four axes; one is a
+# label set. The shape mirrors rcrsr/fastapi-mcp-router (see its
+# .github/labeler.yml); the areas below are derived from THIS repository.
+#
+#   1. AREA (where) -- `area:*` labels, the glob map below. Path-derivable, so
+#      PRs get them automatically (actions/labeler via
+#      .github/workflows/pr-labels.yml). On issues the filer sets them.
+#      Pick ONE primary area, the one that owns the work, and add a second only
+#      when the work is genuinely co-owned.
+#      Four areas today. Split `area:server` into per-concern areas (metadata,
+#      registration, authorize, token, stores) when the package has those
+#      modules, and update .github/scripts/sync-labels.sh in the same PR.
+#        area:server      the library package -- fastapi_oauth_server/, tests/.
+#        area:conformance the official conformance suite harness -- conformance/.
+#        area:docs        documentation -- README, CHANGELOG, docs/, examples/.
+#        area:dx          CI, toolchain, hooks, and root config. Anything no
+#                         consumer of `fastapi-oauth-server` sees.
+#
+#   2. STATUS (why not now) -- the `on-hold` label, issues-only, optional:
+#        on-hold       valid, shaped work deliberately parked.
+#      Blocked on a SPECIFIC issue: use the native issue dependency and NO label.
+#
+#   3. TYPE (what kind) -- native org-level Issue Type, NOT a label, issues-only:
+#        Bug . Feature . Chore . Security . Idea
+#      Feature = a library user would notice it in a release note. Otherwise
+#      Chore. Bug = existing behavior is wrong. Security takes precedence when
+#      the issue is about token handling, redirect validation, client
+#      authentication, or request forgery. Documentation work is NOT a type: it
+#      is `area:docs` on a Bug, Feature, or Chore.
+#
+#   4. PRIORITY (how urgent) -- native org-level Priority Issue Field, NOT a
+#      label, issues-only, optional: High . Medium . Low. Unset = not triaged.
+#
+# TITLES: issues are titled `[<primary-area>] <title>`, lowercase, bare area
+# name. PR titles keep conventional-commit format (`fix(token): ...`).
+#
+# COLORS: area:* uniform blue #1d76db; on-hold gray #d2dae1. Create them with
+# .github/scripts/sync-labels.sh.
+# =============================================================================
+
+'area:server':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'fastapi_oauth_server/**'
+          - 'tests/test_*.py'
+
+'area:conformance':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'conformance/**'
+
+'area:docs':
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'README.md'
+          - 'CHANGELOG.md'
+          - 'docs/**'
+          - 'examples/**'
+
+'area:dx':
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/**'
+          - '.claude/**'
+          - 'scripts/**'
+          - 'tests/conftest.py'
+          - 'tests/__init__.py'
+          - 'pyproject.toml'
+          - 'tach.toml'
+          - 'lefthook.yml'
+          - '.codannaignore'
+          - '.python-version'
+          - 'CLAUDE.md'

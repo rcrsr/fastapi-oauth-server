@@ -1,0 +1,124 @@
+[project]
+name = "fastapi-oauth-server"
+version = "0.1.0"
+description = "Embedded OAuth 2.1 authorization server for FastAPI apps"
+requires-python = ">=3.11"
+license = "MIT"
+readme = "README.md"
+keywords = ["fastapi", "oauth", "oauth2", "authorization-server", "mcp"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "pydantic>=2.9.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/rcrsr/fastapi-oauth-server"
+Repository = "https://github.com/rcrsr/fastapi-oauth-server"
+Issues = "https://github.com/rcrsr/fastapi-oauth-server/issues"
+Documentation = "https://github.com/rcrsr/fastapi-oauth-server/blob/main/docs/README.md"
+Changelog = "https://github.com/rcrsr/fastapi-oauth-server/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = [
+    "build==1.6.1",
+    "httpx2==2.17.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.6",
+    "tach==0.35.3",
+    "twine==7.0.0",
+    "ty==1.0.0",
+    "lefthook==2.2.4",
+    "uvicorn==0.55.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = """
+    -v
+    --strict-markers
+    --strict-config
+    --cov=fastapi_oauth_server
+    --cov-report=term-missing
+    --cov-report=html:coverage/html
+    --cov-report=xml:coverage/coverage.xml
+    --cov-fail-under=80
+    --junitxml=reports/junit.xml
+"""
+markers = [
+    "unit: Unit tests",
+    "integration: Integration tests",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "D", "T20", "C901", "PLR0911", "PLR0912", "PLR0915", "TID251"]
+ignore = ["SIM102", "SIM108", "D212"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Use `object`, a Pydantic model, `dict[str, object]`, a Protocol, or a TypeVar instead of Any."
+"typing_extensions.Any".msg = "Use `object`, a Pydantic model, `dict[str, object]`, a Protocol, or a TypeVar instead of Any."
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B008", "D", "TID251", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"conformance/*" = ["D", "TID251", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"examples/*" = ["D", "TID251", "C901", "PLR0911", "PLR0912", "PLR0915"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+exclude = ["tests/*"]
+
+[tool.coverage.run]
+source = ["fastapi_oauth_server"]
+omit = [
+    "*/tests/*",
+    "*/conftest.py",
+    "*/__init__.py",
+]
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "@abstractmethod",
+]

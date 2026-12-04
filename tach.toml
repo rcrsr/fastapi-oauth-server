@@ -1,0 +1,12 @@
+# Import boundaries between package modules (`uv run tach check --exact`).
+# Leaves import nothing internal. Add a [[modules]] entry before the first import of a new module.
+source_roots = ["."]
+exclude = ["tests", "conformance", "examples", ".venv"]
+
+[[modules]]
+path = "fastapi_oauth_server._version"
+depends_on = []
+
+[[modules]]
+path = "fastapi_oauth_server"
+depends_on = ["fastapi_oauth_server._version"]
