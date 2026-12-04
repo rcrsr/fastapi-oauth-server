@@ -11,17 +11,17 @@ from fastapi import FastAPI
 
 from fastapi_oauth_server import (
     ClientRecord,
+    Endpoint,
     GrantRecord,
     InMemoryClientStore,
     InMemoryGrantStore,
+    LifetimeConfig,
     OAuthServer,
-    models,
 )
 from fastapi_oauth_server.constants import ErrorCode
-from fastapi_oauth_server.crypto import encode_jwt, generate_id, generate_token, hash_token
+from fastapi_oauth_server.crypto import hash_token
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS
-from fastapi_oauth_server.models import RefreshTokenRecord
-from tests.conftest import ServerKwargs
+from tests.conftest import ServerKwargs, header_user
 
 _REVOKE = "/oauth/revoke"
 _TOKEN = "/oauth/token"
@@ -73,7 +73,9 @@ def grants_fixture() -> _SpyGrantStore:
 
 @pytest.fixture(name="server")
 def server_fixture(server_kwargs: ServerKwargs, clients: InMemoryClientStore, grants: _SpyGrantStore) -> OAuthServer:
-    return OAuthServer(**(server_kwargs | {"client_store": clients, "grant_store": grants}))
+    return OAuthServer(
+        **(server_kwargs | {"client_store": clients, "grant_store": grants, "current_user": header_user})
+    )
 
 
 @pytest.fixture(name="client")
@@ -83,46 +85,18 @@ def client_fixture(server: OAuthServer, make_client: Callable[[FastAPI], httpx2.
     return make_client(app)
 
 
-async def _sign_tokens(
-    server: OAuthServer,
-    grants: InMemoryGrantStore,
+async def _mint(
+    http: httpx2.AsyncClient,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
     client_id: str = "c1",
     user_id: str = "u1",
-    absolute_expires_at: datetime | None = None,
 ) -> dict[str, object]:
-    """Store a grant and a refresh token through the public store API and sign a matching access token.
-
-    Only for token shapes the authorization flow cannot produce for the fixed current user.
-    """
-    settings = server.settings
-    grant = await grants.upsert_grant(user_id, client_id, _RESOURCE, ["read"], {})
-    now = models.utc_now()
-    issued_at = int(now.timestamp())
-    access_token = encode_jwt(
-        {
-            "iss": settings.issuer,
-            "sub": user_id,
-            "aud": _RESOURCE,
-            "client_id": client_id,
-            "scope": "read",
-            "jti": generate_id(),
-            "iat": issued_at,
-            "exp": issued_at + int(settings.lifetimes.access_token.total_seconds()),
-            "grant_id": grant.grant_id,
-        },
-        settings.loaded_key,
-    )
-    refresh_token = generate_token()
-    await grants.add_refresh_token(
-        RefreshTokenRecord(
-            token_hash=hash_token(refresh_token),
-            grant_id=grant.grant_id,
-            family_id="fam-1",
-            expires_at=now + settings.lifetimes.refresh_token,
-            absolute_expires_at=absolute_expires_at,
-        )
-    )
-    return {"access_token": access_token, "refresh_token": refresh_token}
+    code, verifier = await issue_code(http, client_id, headers={"x-user": user_id})
+    secret = _SECRET if client_id == "conf" else None
+    response = await exchange_code(http, code, verifier, client_id, client_secret=secret)
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 _Issue = Callable[..., Awaitable[dict[str, object]]]
@@ -130,24 +104,14 @@ _Issue = Callable[..., Awaitable[dict[str, object]]]
 
 @pytest.fixture(name="issue")
 def issue_fixture(
-    server: OAuthServer,
-    grants: _SpyGrantStore,
     client: httpx2.AsyncClient,
     issue_code: Callable[..., Awaitable[tuple[str, str]]],
     exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> _Issue:
-    """Mint tokens through the authorize and token endpoints, or sign directly for shapes the flow cannot make."""
+    """Mint tokens through the authorize and token endpoints."""
 
-    async def issue(
-        client_id: str = "c1", user_id: str = "u1", absolute_expires_at: datetime | None = None
-    ) -> dict[str, object]:
-        if user_id != "u1" or absolute_expires_at is not None:
-            return await _sign_tokens(server, grants, client_id, user_id, absolute_expires_at)
-        code, verifier = await issue_code(client, client_id)
-        secret = _SECRET if client_id == "conf" else None
-        response = await exchange_code(client, code, verifier, client_id, client_secret=secret)
-        assert response.status_code == 200, response.text
-        return response.json()
+    async def issue(client_id: str = "c1", user_id: str = "u1") -> dict[str, object]:
+        return await _mint(client, issue_code, exchange_code, client_id, user_id)
 
     return issue
 
@@ -238,6 +202,7 @@ async def test_revoke_one_grant_keeps_registration_and_other_grant(
 ) -> None:
     first = await issue(user_id="u1")
     second = await issue(user_id="u2")
+    assert await grants.find_grant("u2", "c1", _RESOURCE) is not None
 
     await client.post(_REVOKE, data={"token": str(first["refresh_token"]), "client_id": "c1"})
 
@@ -376,19 +341,31 @@ async def test_revoke_rate_limit_refusal_returns_429_before_any_grant_is_read(
     clients: InMemoryClientStore,
     grants: _SpyGrantStore,
     make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> None:
-    async def refuse(request: object, endpoint: object) -> bool:
-        return False
+    seen: list[object] = []
 
-    server = OAuthServer(**(server_kwargs | {"client_store": clients, "grant_store": grants, "rate_limit": refuse}))
-    tokens = await _sign_tokens(server, grants)
-    grants.calls.clear()
+    async def refuse_revoke(request: object, endpoint: object) -> bool:
+        seen.append(endpoint)
+        return endpoint != Endpoint.REVOKE
+
+    server = OAuthServer(
+        **(
+            server_kwargs
+            | {"client_store": clients, "grant_store": grants, "current_user": header_user, "rate_limit": refuse_revoke}
+        )
+    )
     app = FastAPI()
     app.include_router(server.router)
+    http = make_client(app)
+    tokens = await _mint(http, issue_code, exchange_code)
+    grants.calls.clear()
 
-    response = await make_client(app).post(_REVOKE, data={"token": str(tokens["refresh_token"]), "client_id": "c1"})
+    response = await http.post(_REVOKE, data={"token": str(tokens["refresh_token"]), "client_id": "c1"})
 
     _assert_error(response, 429, "temporarily_unavailable")
+    assert Endpoint.REVOKE in seen
     assert grants.calls == []
 
 
@@ -508,17 +485,38 @@ async def test_revoke_expired_access_token_returns_empty_ok_and_keeps_grant(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_revoke_refresh_token_past_absolute_expiry_but_inside_sliding_window_keeps_grant(
-    client: httpx2.AsyncClient, server: OAuthServer, grants: _SpyGrantStore, frozen_clock: list[datetime], issue: _Issue
+    server_kwargs: ServerKwargs,
+    clients: InMemoryClientStore,
+    grants: _SpyGrantStore,
+    frozen_clock: list[datetime],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> None:
+    lifetimes = LifetimeConfig(refresh_token=timedelta(days=1), refresh_token_absolute=timedelta(days=1))
+    server = OAuthServer(
+        **(
+            server_kwargs
+            | {"client_store": clients, "grant_store": grants, "current_user": header_user, "lifetimes": lifetimes}
+        )
+    )
+    app = FastAPI()
+    app.include_router(server.router)
+    http = make_client(app)
     start = frozen_clock[0]
-    tokens = await issue(absolute_expires_at=start + timedelta(days=1))
-    frozen_clock[0] = start + timedelta(days=2)
-    stored = await grants.get_refresh_token(hash_token(str(tokens["refresh_token"])))
+    first = await _mint(http, issue_code, exchange_code)
+    frozen_clock[0] = start + timedelta(hours=12)
+    rotated = await _refresh(http, first["refresh_token"])
+    assert rotated.status_code == 200
+    second = rotated.json()
+    frozen_clock[0] = start + timedelta(hours=25)
+    stored = await grants.get_refresh_token(hash_token(str(second["refresh_token"])))
     assert stored is not None
-    assert stored.expires_at > frozen_clock[0]
+    assert stored.absolute_expires_at == start + timedelta(days=1)
+    assert stored.absolute_expires_at <= frozen_clock[0] < stored.expires_at
     grants.calls.clear()
 
-    response = await client.post(_REVOKE, data={"token": str(tokens["refresh_token"]), "client_id": "c1"})
+    response = await http.post(_REVOKE, data={"token": str(second["refresh_token"]), "client_id": "c1"})
 
     _assert_empty_ok(response)
     assert "delete_grant" not in grants.calls

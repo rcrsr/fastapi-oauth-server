@@ -12,7 +12,7 @@ import httpx2
 import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
-from fastapi import FastAPI
+from fastapi import FastAPI, Header
 
 from fastapi_oauth_server import (
     ApproveRegistrationHook,
@@ -37,6 +37,11 @@ REDIRECT_URI = "https://app.example.com/cb"
 
 async def _current_user() -> str | None:
     return "u1"
+
+
+async def header_user(x_user: str | None = Header(default="u1")) -> str | None:
+    """Return the user named by the x-user header, u1 when absent."""
+    return x_user
 
 
 class SpyGrantStore(InMemoryGrantStore):

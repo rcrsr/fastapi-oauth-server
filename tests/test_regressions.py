@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Header
+from fastapi import FastAPI
 
 from fastapi_oauth_server import (
     ClientRecord,
@@ -27,7 +27,7 @@ from fastapi_oauth_server import (
 from fastapi_oauth_server.crypto import encode_jwt, load_signing_key
 from fastapi_oauth_server.errors import error_body
 from fastapi_oauth_server.stores import code_key, pending_key
-from tests.conftest import ServerKwargs, SpyGrantStore
+from tests.conftest import ServerKwargs, SpyGrantStore, header_user
 
 _ISSUER = "https://auth.example.com"
 _REDIRECT = "https://app.example.com/cb"
@@ -43,10 +43,6 @@ _METADATA = "/.well-known/oauth-authorization-server"
 _CHALLENGE = "a" * 43
 _SIGNING_KEY = "s" * 32
 _THIRTY_DAYS = timedelta(days=30)
-
-
-async def _header_user(x_user: str | None = Header(default="u1")) -> str | None:
-    return x_user
 
 
 class _SpyClientStore(InMemoryClientStore):
@@ -128,7 +124,7 @@ def build_fixture(
     def build(**overrides: Unpack[ServerKwargs]) -> tuple[OAuthServer, httpx2.AsyncClient]:
         arguments: ServerKwargs = {
             **server_kwargs,
-            "current_user": _header_user,
+            "current_user": header_user,
             "scopes": {"read": "Read", "write": "Write"},
             "client_store": clients,
             "grant_store": grants,

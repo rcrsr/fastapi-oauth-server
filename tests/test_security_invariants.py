@@ -22,7 +22,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
-from fastapi import FastAPI, Header
+from fastapi import FastAPI
 
 import fastapi_oauth_server
 from fastapi_oauth_server import (
@@ -50,7 +50,7 @@ from fastapi_oauth_server.errors import (
     error_response,
 )
 from fastapi_oauth_server.stores import code_key
-from tests.conftest import ServerKwargs, SpyGrantStore
+from tests.conftest import ServerKwargs, SpyGrantStore, header_user
 
 
 @pytest.mark.unit
@@ -219,10 +219,6 @@ _FORM = {"content-type": "application/x-www-form-urlencoded"}
 _PACKAGE_DIR = Path(fastapi_oauth_server.__file__).parent
 
 
-async def _user(x_user: str | None = Header(default="u1")) -> str | None:
-    return x_user
-
-
 class _SpyClientStore(InMemoryClientStore):
     """Records every secret check and every client record that reaches the store."""
 
@@ -333,7 +329,7 @@ def build_env_fixture(make_client: Callable[[FastAPI], httpx2.AsyncClient]) -> C
             "resources": [_RESOURCE],
             "signing_key": signing_key,
             "consent_url": "https://app.example.com/consent",
-            "current_user": _user,
+            "current_user": header_user,
             "scopes": {"read": "Read", "write": "Write"},
             "client_store": clients,
             "grant_store": grants,

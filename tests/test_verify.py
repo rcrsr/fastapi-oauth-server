@@ -474,9 +474,11 @@ async def test_verify_access_token_returns_none_for_token_of_another_resource(hs
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_verify_access_token_returns_none_for_deleted_grant(hs_harness: _Harness) -> None:
-    grant = await hs_harness.grant()
-    token = hs_harness.sign_access_token(grant)
-    await hs_harness.grants.delete_grant(grant.grant_id)
+    token = await hs_harness.access_token()
+    claims = await hs_harness.server.verify_access_token(token, resource=_RESOURCE_A)
+    assert claims is not None
+
+    await hs_harness.grants.delete_grant(claims["grant_id"])
 
     assert await hs_harness.server.verify_access_token(token, resource=_RESOURCE_A) is None
 
