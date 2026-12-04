@@ -1,0 +1,158 @@
+"""Records, the UTC clock, and the fixed lifetime of authorization codes and pending requests."""
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal, TypedDict, TypeVar
+from urllib.parse import urlsplit
+
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator
+
+from fastapi_oauth_server.constants import AuthMethod, GrantType
+
+EPHEMERAL_LIFETIME = timedelta(seconds=600)
+"""Fixed lifetime of an authorization code and a pending authorization request."""
+
+_RecordT = TypeVar("_RecordT", bound=BaseModel)
+
+
+def utc_now() -> datetime:
+    """Return the current time as a timezone-aware UTC datetime.
+
+    Every lifetime check uses this clock; tests advance time by patching it.
+    """
+    return datetime.now(UTC)
+
+
+def _to_utc(value: datetime) -> datetime:
+    return value.astimezone(UTC)
+
+
+UtcDatetime = Annotated[AwareDatetime, AfterValidator(_to_utc)]
+"""A timezone-aware datetime normalized to UTC."""
+
+
+def is_https_url(value: str) -> bool:
+    """Return True when the value is an absolute HTTPS URL with a host."""
+    try:
+        parts = urlsplit(value)
+        return parts.scheme == "https" and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+class ClientRecord(BaseModel):
+    """A registered OAuth client. The client store owns secrets; the record holds none."""
+
+    client_id: str = Field(min_length=1, max_length=255)
+    client_name: str | None = None
+    redirect_uris: list[str] = Field(min_length=1, max_length=10)
+    token_endpoint_auth_method: AuthMethod = AuthMethod.NONE
+    grant_types: list[GrantType] = Field(
+        default_factory=lambda: [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]
+    )
+    scope: str | None = None
+    application_type: Literal["web", "native"] | None = None
+    logo_uri: str | None = None
+    client_uri: str | None = None
+    created_at: UtcDatetime = Field(default_factory=lambda: utc_now())
+    claimed: bool = True
+    disabled: bool = False
+
+    @field_validator("logo_uri", "client_uri")
+    @classmethod
+    def _require_https_url(cls, value: str | None) -> str | None:
+        if value is not None and not is_https_url(value):
+            raise ValueError("must be an HTTPS URL")
+        return value
+
+
+class GrantRecord(BaseModel):
+    """The single grant for a (user, client, resource) tuple."""
+
+    grant_id: str
+    user_id: str | None = None
+    client_id: str
+    resource: str
+    scopes: list[str]
+    extra_claims: dict[str, object] = Field(default_factory=dict)
+    created_at: UtcDatetime = Field(default_factory=lambda: utc_now())
+    updated_at: UtcDatetime = Field(default_factory=lambda: utc_now())
+
+
+class RefreshTokenRecord(BaseModel):
+    """One issued refresh token; tokens of one authorization share a family."""
+
+    token_hash: str
+    grant_id: str
+    family_id: str
+    expires_at: UtcDatetime
+    absolute_expires_at: UtcDatetime | None = None
+    used_at: UtcDatetime | None = None
+
+
+class AccessTokenClaims(TypedDict):
+    """Claims of an issued access token; extra grant-hook claims ride along beside these keys."""
+
+    iss: str
+    sub: str
+    aud: str
+    client_id: str
+    scope: str
+    jti: str
+    iat: int
+    exp: int
+    grant_id: str
+
+
+class PendingAuthorization(BaseModel):
+    """An authorization request awaiting user approval."""
+
+    client_id: str
+    redirect_uri: str | None = None
+    state: str | None = None
+    code_challenge: str
+    scopes: list[str]
+    resource: str
+    created_at: UtcDatetime = Field(default_factory=lambda: utc_now())
+
+
+class AuthorizationCode(BaseModel):
+    """An issued authorization code awaiting exchange."""
+
+    client_id: str
+    redirect_uri: str | None = None
+    code_challenge: str
+    user_id: str | None = None
+    scopes: list[str]
+    resource: str
+    hook_values: dict[str, object] = Field(default_factory=dict)
+    issued_at: UtcDatetime = Field(default_factory=lambda: utc_now())
+
+
+class CachedClientMetadata(BaseModel):
+    """A validated client metadata document held in the cache."""
+
+    document: dict[str, object]
+    expires_at: UtcDatetime
+
+
+def serialize_record(record: BaseModel) -> str:
+    """Serialize a record to the JSON string an ephemeral store holds."""
+    return record.model_dump_json()
+
+
+def parse_record(model: type[_RecordT], value: str | None) -> _RecordT | None:
+    """Parse an ephemeral value as a record.
+
+    Args:
+        model: Expected record type.
+        value: Stored JSON string, or None.
+
+    Returns:
+        The record, or None when the value is absent or does not parse as `model`.
+    """
+    if value is None:
+        return None
+    try:
+        return model.model_validate_json(value)
+    except ValidationError:
+        return None

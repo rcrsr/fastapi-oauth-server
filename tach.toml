@@ -1,5 +1,19 @@
 # Import boundaries between package modules (`uv run tach check --exact`).
 # Leaves import nothing internal. Add a [[modules]] entry before the first import of a new module.
+#
+# Module layers; a module imports only from lower layers, as its depends_on lists:
+#   0 constants, crypto
+#   1 models, errors
+#   2 stores
+#   3 redis_store
+#   4 config
+#   5 redirects, metadata
+#   6 cimd
+#   7 registration, authorize, tokens
+#   8 server
+#   9 __init__
+# A task that creates a package module adds its [[modules]] entry before the first import.
+# depends_on lists only the internal modules it actually imports, each allowed by the layers above.
 source_roots = ["."]
 exclude = ["tests", "conformance", "examples", ".venv"]
 
@@ -9,4 +23,117 @@ depends_on = []
 
 [[modules]]
 path = "fastapi_oauth_server"
-depends_on = ["fastapi_oauth_server._version"]
+depends_on = [
+    "fastapi_oauth_server._version",
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.redis_store",
+    "fastapi_oauth_server.server",
+    "fastapi_oauth_server.stores",
+]
+
+[[modules]]
+path = "fastapi_oauth_server.constants"
+depends_on = []
+
+[[modules]]
+path = "fastapi_oauth_server.errors"
+depends_on = ["fastapi_oauth_server.constants"]
+
+[[modules]]
+path = "fastapi_oauth_server.crypto"
+depends_on = []
+
+[[modules]]
+path = "fastapi_oauth_server.models"
+depends_on = ["fastapi_oauth_server.constants"]
+
+[[modules]]
+path = "fastapi_oauth_server.stores"
+depends_on = ["fastapi_oauth_server.models", "fastapi_oauth_server.crypto"]
+
+[[modules]]
+path = "fastapi_oauth_server.redis_store"
+depends_on = ["fastapi_oauth_server.stores"]
+
+[[modules]]
+path = "fastapi_oauth_server.config"
+depends_on = [
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.stores",
+    "fastapi_oauth_server.redis_store",
+]
+
+[[modules]]
+path = "fastapi_oauth_server.redirects"
+depends_on = ["fastapi_oauth_server.constants", "fastapi_oauth_server.errors"]
+
+[[modules]]
+path = "fastapi_oauth_server.metadata"
+depends_on = ["fastapi_oauth_server.constants", "fastapi_oauth_server.config"]
+
+[[modules]]
+path = "fastapi_oauth_server.server"
+depends_on = [
+    "fastapi_oauth_server.authorize",
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.metadata",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.registration",
+    "fastapi_oauth_server.stores",
+    "fastapi_oauth_server.tokens",
+]
+
+[[modules]]
+path = "fastapi_oauth_server.registration"
+depends_on = [
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.redirects",
+]
+
+[[modules]]
+path = "fastapi_oauth_server.cimd"
+depends_on = [
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.redirects",
+    "fastapi_oauth_server.stores",
+]
+
+[[modules]]
+path = "fastapi_oauth_server.authorize"
+depends_on = [
+    "fastapi_oauth_server.cimd",
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.redirects",
+    "fastapi_oauth_server.stores",
+]
+
+[[modules]]
+path = "fastapi_oauth_server.tokens"
+depends_on = [
+    "fastapi_oauth_server.cimd",
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.stores",
+]

@@ -1,0 +1,520 @@
+"""Configuration objects, hook types, and the single validation step for server settings.
+
+`validate_config` is the only place that raises `ValueError` for bad configuration. The
+per-argument checks are helpers that return a problem message (or None); `validate_config`
+itself raises the first one, so the traceback of every configuration error ends in it.
+"""
+
+import importlib.util
+import inspect
+import re
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import TYPE_CHECKING, cast
+from urllib.parse import SplitResult, urlsplit
+
+from fastapi import Request
+
+from fastapi_oauth_server.constants import LOOPBACK_HOSTS, Endpoint
+from fastapi_oauth_server.crypto import (
+    HS256,
+    HS256_MIN_KEY_BYTES,
+    RS256,
+    RSA_MIN_KEY_BITS,
+    LoadedKey,
+    key_algorithm,
+    load_signing_key,
+)
+from fastapi_oauth_server.models import ClientRecord
+from fastapi_oauth_server.redis_store import RedisEphemeralStore
+from fastapi_oauth_server.stores import (
+    ClientStore,
+    EphemeralStore,
+    GrantStore,
+    InMemoryClientStore,
+    InMemoryEphemeralStore,
+    InMemoryGrantStore,
+)
+
+if TYPE_CHECKING:
+    from fastapi_oauth_server.crypto import SigningKey
+
+_SCOPE_TOKEN_RE = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+_MAX_METADATA_TIMEOUT = timedelta(seconds=5)
+_MAX_METADATA_BYTES = 5120
+_MIN_ACCESS_TOKEN_LIFETIME = timedelta(seconds=1)
+_ENDPOINT_PREFIX = "/oauth"
+
+NormalizeScopeHook = Callable[[Sequence[str] | None, ClientRecord], Awaitable[Sequence[str]]]
+"""Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out."""
+
+ApproveRegistrationHook = Callable[[ClientRecord], Awaitable[bool]]
+"""Async hook deciding a dynamic registration: the would-be client in, True to accept out."""
+
+OnGrantHook = Callable[[str, ClientRecord, Sequence[str], str], Awaitable[Mapping[str, object] | None]]
+"""Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
+
+Keys must be strings at every depth and values must be JSON; tuples are stored as JSON arrays.
+"""
+
+RateLimitHook = Callable[[Request, Endpoint], Awaitable[bool]]
+"""Async hook run first on every endpoint: the request and endpoint in, False to refuse with a 429."""
+
+
+@dataclass(frozen=True)
+class MetadataResponse:
+    """Response a metadata fetcher returns for a client metadata document.
+
+    Attributes:
+        status_code: HTTP status code of the response.
+        body: Raw response body, already limited to the configured size.
+        cache_control: Value of the `Cache-Control` header, or None when absent.
+    """
+
+    status_code: int
+    body: bytes
+    cache_control: str | None = None
+
+
+MetadataFetcher = Callable[[str, str], Awaitable[MetadataResponse]]
+"""Async function fetching a client metadata document: document URL and vetted address in, response out."""
+
+
+@dataclass(frozen=True)
+class LifetimeConfig:
+    """Token and client lifetimes; validated when the server is constructed.
+
+    Attributes:
+        access_token: Access token lifetime.
+        refresh_token: Refresh token lifetime, sliding.
+        refresh_token_absolute: Optional cap on a refresh chain, at least `refresh_token` when set.
+        unclaimed_client: How long a registered client may stay without a grant.
+    """
+
+    access_token: timedelta = timedelta(hours=1)
+    refresh_token: timedelta = timedelta(days=30)
+    refresh_token_absolute: timedelta | None = None
+    unclaimed_client: timedelta = timedelta(hours=24)
+
+
+@dataclass(frozen=True)
+class ClientMetadataConfig:
+    """Client ID Metadata Document settings; can only tighten the built-in limits.
+
+    Constructing one validates nothing; the server validates it when it is constructed.
+
+    Attributes:
+        timeout: Fetch timeout, above zero and at most 5 seconds.
+        max_bytes: Maximum document size, 1 to 5120.
+        fetch: Fetcher called with the document URL and the vetted IP address; required
+            when the `cimd` extra is not installed.
+    """
+
+    timeout: timedelta = timedelta(seconds=5)
+    max_bytes: int = 5120
+    fetch: MetadataFetcher | None = None
+
+
+@dataclass(frozen=True)
+class ServerSettings:
+    """Validated, immutable settings that `validate_config` returns.
+
+    Attributes:
+        issuer: Issuer URL as configured.
+        issuer_path: Path of the issuer URL, empty when it has none.
+        authorize_url: Authorization endpoint URL.
+        consent_details_base_url: Base URL of pending-request details; the request id is appended.
+        decision_url: Consent decision endpoint URL.
+        token_url: Token endpoint URL.
+        register_url: Registration endpoint URL, None when dynamic registration is off.
+        revoke_url: Revocation endpoint URL.
+        jwks_url: JWKS URL, None unless the algorithm is RS256.
+        loaded_key: The signing key parsed once at validation, used for every sign and verify;
+            the raw key is not kept on the settings.
+        client_store: Client store in use.
+        grant_store: Grant store in use.
+        ephemeral_store: Ephemeral store in use, bound when it is a Redis store.
+        used_in_memory_default: True when any store fell back to its in-memory default, so the
+            server calls `warn_in_memory_stores()`.
+        lifetimes: Lifetimes in use.
+        client_metadata: Client metadata document settings, None when documents are off.
+        scopes: Scope names mapped to descriptions, or None.
+        resources: Accepted resource URLs.
+        consent_url: Consent page URL.
+        current_user: FastAPI dependency returning the user id or None.
+        normalize_scope: Optional scope hook.
+        approve_registration: Optional registration hook.
+        on_grant: Optional grant hook.
+        rate_limit: Optional rate-limit hook.
+        dynamic_registration: Whether the registration endpoint is served.
+        metadata_paths: Standard metadata paths followed by the extra paths.
+    """
+
+    issuer: str
+    issuer_path: str
+    authorize_url: str
+    consent_details_base_url: str
+    decision_url: str
+    token_url: str
+    register_url: str | None
+    revoke_url: str
+    jwks_url: str | None
+    loaded_key: LoadedKey
+    client_store: ClientStore
+    grant_store: GrantStore
+    ephemeral_store: EphemeralStore
+    used_in_memory_default: bool
+    lifetimes: LifetimeConfig
+    client_metadata: ClientMetadataConfig | None
+    scopes: Mapping[str, str] | None
+    resources: tuple[str, ...]
+    consent_url: str
+    current_user: Callable[..., object]
+    normalize_scope: NormalizeScopeHook | None
+    approve_registration: ApproveRegistrationHook | None
+    on_grant: OnGrantHook | None
+    rate_limit: RateLimitHook | None
+    dynamic_registration: bool
+    metadata_paths: tuple[str, ...] = field(default=())
+
+    @property
+    def algorithm(self) -> str:
+        """Return `"HS256"` or `"RS256"`, as chosen by the key type."""
+        return self.loaded_key.algorithm
+
+
+def validate_config(
+    *,
+    issuer: str,
+    resources: Sequence[str],
+    signing_key: "SigningKey",
+    consent_url: str,
+    current_user: Callable[..., object],
+    scopes: Mapping[str, str] | None = None,
+    client_store: ClientStore | None = None,
+    grant_store: GrantStore | None = None,
+    ephemeral_store: EphemeralStore | None = None,
+    dynamic_registration: bool = True,
+    client_metadata: ClientMetadataConfig | None = None,
+    lifetimes: LifetimeConfig | None = None,
+    normalize_scope: NormalizeScopeHook | None = None,
+    approve_registration: ApproveRegistrationHook | None = None,
+    on_grant: OnGrantHook | None = None,
+    rate_limit: RateLimitHook | None = None,
+    extra_metadata_paths: Sequence[str] = (),
+) -> ServerSettings:
+    """Validate every server argument and derive the settings the server runs on.
+
+    Checks run in argument order and the first problem is raised. A Redis ephemeral store is
+    bound here. The in-memory warning is not logged here; the caller reads
+    `used_in_memory_default`.
+
+    Args:
+        issuer: Issuer URL; HTTPS, or HTTP on a loopback host; no query, fragment, or trailing slash.
+        resources: Accepted resource URLs; non-empty, without duplicates.
+        signing_key: HS256 secret (at least 32 bytes), or an RSA private key or PEM (at least 2048 bits).
+        consent_url: Consent page URL; may carry a query.
+        current_user: FastAPI dependency returning a user id or None; sync or async.
+        scopes: Scope names mapped to descriptions.
+        client_store: Client store, in-memory when None.
+        grant_store: Grant store, in-memory when None.
+        ephemeral_store: Ephemeral store, in-memory when None.
+        dynamic_registration: Whether to serve the registration endpoint.
+        client_metadata: Enables client metadata documents when set.
+        lifetimes: Lifetimes, defaults when None.
+        normalize_scope: Optional async scope hook.
+        approve_registration: Optional async registration hook.
+        on_grant: Optional async grant hook.
+        rate_limit: Optional async rate-limit hook.
+        extra_metadata_paths: Additional metadata paths to serve.
+
+    Returns:
+        The frozen settings.
+
+    Raises:
+        ValueError: If any argument is invalid or a required extra is missing; the message
+            names the argument and never includes the signing key.
+    """
+    lifetime_config = lifetimes if lifetimes is not None else LifetimeConfig()
+    try:
+        issuer_path = urlsplit(issuer).path if isinstance(issuer, str) else ""
+    except ValueError:
+        raise ValueError("issuer is not a valid URL") from None
+    algorithm = key_algorithm(signing_key)
+    base = f"{issuer_path}{_ENDPOINT_PREFIX}"
+    key_or_problem = _load_signing_key(signing_key)
+    key_problem = key_or_problem if isinstance(key_or_problem, str) else None
+    standard_paths = _standard_metadata_paths(issuer_path)
+    routes = _endpoint_routes(base, dynamic_registration, algorithm)
+    problem = _first_problem(
+        (
+            lambda: _issuer_problem(issuer),
+            lambda: _resources_problem(resources),
+            lambda: key_problem,
+            lambda: _url_problem("consent_url", consent_url, allow_query=True),
+            lambda: None if callable(current_user) else "current_user must be callable",
+            lambda: _scopes_problem(scopes),
+            lambda: _store_problem("client_store", client_store, ClientStore),
+            lambda: _store_problem("grant_store", grant_store, GrantStore),
+            lambda: _store_problem("ephemeral_store", ephemeral_store, EphemeralStore),
+            lambda: _bind_problem(ephemeral_store),
+            lambda: _lifetimes_problem(lifetimes),
+            lambda: _client_metadata_problem(client_metadata),
+            lambda: _hook_problem("normalize_scope", normalize_scope),
+            lambda: _hook_problem("approve_registration", approve_registration),
+            lambda: _hook_problem("on_grant", on_grant),
+            lambda: _hook_problem("rate_limit", rate_limit),
+            lambda: _extra_paths_problem(extra_metadata_paths, standard_paths, routes),
+        )
+    )
+    if problem is not None:
+        raise ValueError(problem)
+    loaded_key = cast("LoadedKey", key_or_problem)  # a key problem was raised above
+    used_default = client_store is None or grant_store is None or ephemeral_store is None
+    return ServerSettings(
+        issuer=issuer,
+        issuer_path=issuer_path,
+        authorize_url=f"{issuer}{_ENDPOINT_PREFIX}/authorize",
+        consent_details_base_url=f"{issuer}{_ENDPOINT_PREFIX}/authorize/requests/",
+        decision_url=f"{issuer}{_ENDPOINT_PREFIX}/authorize/decision",
+        token_url=f"{issuer}{_ENDPOINT_PREFIX}/token",
+        register_url=f"{issuer}{_ENDPOINT_PREFIX}/register" if dynamic_registration else None,
+        revoke_url=f"{issuer}{_ENDPOINT_PREFIX}/revoke",
+        jwks_url=f"{issuer}{_ENDPOINT_PREFIX}/jwks.json" if algorithm == RS256 else None,
+        loaded_key=loaded_key,
+        client_store=(
+            client_store
+            if client_store is not None
+            else InMemoryClientStore(unclaimed_lifetime=lifetime_config.unclaimed_client)
+        ),
+        grant_store=grant_store if grant_store is not None else InMemoryGrantStore(),
+        ephemeral_store=ephemeral_store if ephemeral_store is not None else InMemoryEphemeralStore(),
+        used_in_memory_default=used_default,
+        lifetimes=lifetime_config,
+        client_metadata=client_metadata,
+        scopes=dict(scopes) if scopes is not None else None,
+        resources=tuple(resources),
+        consent_url=consent_url,
+        current_user=current_user,
+        normalize_scope=normalize_scope,
+        approve_registration=approve_registration,
+        on_grant=on_grant,
+        rate_limit=rate_limit,
+        dynamic_registration=dynamic_registration,
+        metadata_paths=standard_paths + tuple(extra_metadata_paths),
+    )
+
+
+def _first_problem(checks: Iterable[Callable[[], str | None]]) -> str | None:
+    for check in checks:
+        problem = check()
+        if problem is not None:
+            return problem
+    return None
+
+
+def _standard_metadata_paths(issuer_path: str) -> tuple[str, ...]:
+    paths = (
+        f"/.well-known/oauth-authorization-server{issuer_path}",
+        f"/.well-known/openid-configuration{issuer_path}",
+    )
+    if issuer_path:
+        return (*paths, f"{issuer_path}/.well-known/openid-configuration")
+    return paths
+
+
+def _endpoint_routes(base: str, dynamic_registration: bool, algorithm: str) -> tuple[str, ...]:
+    routes = [f"{base}/authorize", f"{base}/authorize/requests/{{request_id}}", f"{base}/authorize/decision"]
+    routes += [f"{base}/token", f"{base}/revoke"]
+    if dynamic_registration:
+        routes.append(f"{base}/register")
+    if algorithm == RS256:
+        routes.append(f"{base}/jwks.json")
+    return tuple(routes)
+
+
+def _url_problem(name: str, value: object, *, allow_query: bool = False) -> str | None:
+    if not isinstance(value, str) or not value:
+        return f"{name} must be a URL string"
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        return f"{name} must not contain whitespace or control characters"
+    try:
+        parts = urlsplit(value)
+        _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
+    except ValueError:
+        return f"{name} is not a valid URL"
+    return _first_problem(
+        (
+            lambda: None if value.startswith(f"{parts.scheme}:") else f"{name} must use a lowercase scheme",
+            lambda: f"{name} must not contain userinfo" if "@" in parts.netloc else None,
+            lambda: _scheme_host_problem(name, parts),
+            lambda: f"{name} must not contain a fragment" if "#" in value else None,
+            lambda: f"{name} must not contain a query" if "?" in value and not allow_query else None,
+        )
+    )
+
+
+def _scheme_host_problem(name: str, parts: SplitResult) -> str | None:
+    loopback_http = parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS
+    if (parts.scheme != "https" and not loopback_http) or not parts.hostname:
+        return f"{name} must be an HTTPS URL (HTTP is allowed only on localhost, 127.0.0.1, or [::1])"
+    return None
+
+
+def _issuer_problem(issuer: object) -> str | None:
+    problem = _url_problem("issuer", issuer)
+    if problem is not None:
+        return problem
+    return "issuer must not end with a slash" if str(issuer).endswith("/") else None
+
+
+def _resources_problem(resources: object) -> str | None:
+    if isinstance(resources, str) or not isinstance(resources, Sequence) or not resources:
+        return "resources must be a non-empty sequence of URLs"
+    for resource in resources:
+        problem = _url_problem("resources", resource, allow_query=True)
+        if problem is not None:
+            return f"{problem} (entry {resource!r})" if isinstance(resource, str) else problem
+    if len(set(resources)) != len(resources):
+        return "resources must not contain duplicates"
+    return None
+
+
+def _load_signing_key(signing_key: "SigningKey") -> LoadedKey | str:
+    try:
+        loaded = load_signing_key(signing_key)
+    except ImportError:
+        return "signing_key needs the rs256 extra: pip install fastapi-oauth-server[rs256]"
+    except ValueError:
+        return "signing_key is not a valid RSA private key or HS256 secret"
+    if loaded.algorithm == HS256 and loaded.size < HS256_MIN_KEY_BYTES:
+        return f"signing_key must be at least {HS256_MIN_KEY_BYTES} bytes for HS256"
+    if loaded.algorithm == RS256 and loaded.size < RSA_MIN_KEY_BITS:
+        return f"signing_key must be an RSA key of at least {RSA_MIN_KEY_BITS} bits"
+    return loaded
+
+
+def _scopes_problem(scopes: Mapping[str, str] | None) -> str | None:
+    if scopes is None:
+        return None
+    if not isinstance(scopes, Mapping):
+        return "scopes must map scope names to descriptions"
+    for name in scopes:
+        if not isinstance(name, str) or _SCOPE_TOKEN_RE.fullmatch(name) is None:
+            return f"scopes contains a name that is not a valid scope token: {name!r}"
+    return None
+
+
+def _store_problem(name: str, store: object, abc_type: type) -> str | None:
+    if store is None or isinstance(store, abc_type):
+        return None
+    return f"{name} must be an instance of {abc_type.__name__}"
+
+
+def _bind_problem(store: EphemeralStore | None) -> str | None:
+    if not isinstance(store, RedisEphemeralStore):
+        return None
+    try:
+        store.bind()
+    except ImportError:
+        return "ephemeral_store needs the redis extra: pip install fastapi-oauth-server[redis]"
+    except ValueError:
+        return "ephemeral_store could not be bound: the Redis URL is not valid"
+    return None
+
+
+def _lifetimes_problem(lifetimes: LifetimeConfig | None) -> str | None:
+    if lifetimes is None:
+        return None
+    if not isinstance(lifetimes, LifetimeConfig):
+        return "lifetimes must be a LifetimeConfig"
+    return _first_problem(
+        (
+            lambda: _lifetime_type_problem(lifetimes),
+            lambda: _lifetime_range_problem(lifetimes),
+        )
+    )
+
+
+def _lifetime_type_problem(lifetimes: LifetimeConfig) -> str | None:
+    for name in ("access_token", "refresh_token", "refresh_token_absolute", "unclaimed_client"):
+        value = getattr(lifetimes, name)
+        if not isinstance(value, timedelta) and not (name == "refresh_token_absolute" and value is None):
+            return f"lifetimes.{name} must be a timedelta"
+    return None
+
+
+def _lifetime_range_problem(lifetimes: LifetimeConfig) -> str | None:
+    for name in ("refresh_token", "unclaimed_client"):
+        if getattr(lifetimes, name) <= timedelta(0):
+            return f"lifetimes.{name} must be greater than zero"
+    if lifetimes.access_token < _MIN_ACCESS_TOKEN_LIFETIME:
+        return "lifetimes.access_token must be at least 1 second"
+    absolute = lifetimes.refresh_token_absolute
+    if absolute is not None and absolute < lifetimes.refresh_token:
+        return "lifetimes.refresh_token_absolute must be at least lifetimes.refresh_token"
+    return None
+
+
+def _client_metadata_problem(config: ClientMetadataConfig | None) -> str | None:
+    if config is None:
+        return None
+    if not isinstance(config, ClientMetadataConfig):
+        return "client_metadata must be a ClientMetadataConfig"
+    return _first_problem(
+        (
+            lambda: _metadata_type_problem(config),
+            lambda: _metadata_range_problem(config),
+            lambda: _hook_problem("client_metadata.fetch", config.fetch),
+            lambda: _metadata_fetch_problem(config),
+        )
+    )
+
+
+def _metadata_type_problem(config: ClientMetadataConfig) -> str | None:
+    if not isinstance(config.timeout, timedelta):
+        return "client_metadata.timeout must be a timedelta"
+    if not isinstance(config.max_bytes, int) or isinstance(config.max_bytes, bool):
+        return "client_metadata.max_bytes must be an int"
+    return None
+
+
+def _metadata_range_problem(config: ClientMetadataConfig) -> str | None:
+    if not timedelta(0) < config.timeout <= _MAX_METADATA_TIMEOUT:
+        return "client_metadata.timeout must be above zero and at most 5 seconds"
+    if not 1 <= config.max_bytes <= _MAX_METADATA_BYTES:
+        return f"client_metadata.max_bytes must be between 1 and {_MAX_METADATA_BYTES}"
+    return None
+
+
+def _metadata_fetch_problem(config: ClientMetadataConfig) -> str | None:
+    if config.fetch is None and importlib.util.find_spec("httpx") is None:
+        return "client_metadata needs a fetch function or the cimd extra: pip install fastapi-oauth-server[cimd]"
+    return None
+
+
+def _hook_problem(name: str, hook: object) -> str | None:
+    if hook is None:
+        return None
+    if inspect.iscoroutinefunction(hook) or (callable(hook) and inspect.iscoroutinefunction(type(hook).__call__)):
+        return None
+    return f"{name} must be an async def callable"
+
+
+def _extra_paths_problem(paths: Sequence[str], standard: tuple[str, ...], routes: tuple[str, ...]) -> str | None:
+    seen: set[str] = set()
+    for path in paths:
+        if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
+            return f"extra_metadata_paths entry must start with / and carry no query or fragment: {path!r}"
+        if path in standard or path in seen:
+            return f"extra_metadata_paths entry duplicates a standard or listed path: {path!r}"
+        if any(_route_matches(route, path) for route in routes):
+            return f"extra_metadata_paths entry shadows an endpoint route: {path!r}"
+        seen.add(path)
+    return None
+
+
+def _route_matches(route: str, path: str) -> bool:
+    pattern = re.sub(r"\\\{[^}]+\\\}", "[^/]+", re.escape(route))
+    return re.fullmatch(pattern, path) is not None

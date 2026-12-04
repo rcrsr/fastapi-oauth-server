@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-fastapi-oauth-server is an embedded OAuth 2.1 authorization server for FastAPI apps. It will own authorization-server metadata, client registration, the authorize and token endpoints, refresh rotation, revocation, and an access-token verification function. The package is pre-alpha: it holds the toolchain and no endpoint yet.
+fastapi-oauth-server is an embedded OAuth 2.1 authorization server for FastAPI apps. It owns authorization-server metadata, client registration, the authorize and token endpoints, refresh rotation, revocation, and an access-token verification function. The package is pre-alpha: the server and its endpoints exist, and no release has shipped.
 
 Its sibling `fastapi-mcp-router` is the resource server and the reference for conventions. Neither package imports the other; they connect through plain values (issuer URL, resource URL, a verification callable).
 
@@ -13,6 +13,9 @@ Its sibling `fastapi-mcp-router` is the resource server and the reference for co
 ```bash
 # Run all tests (includes coverage, enforces 80% minimum)
 uv run pytest
+
+# Cross-version run in a throwaway environment, so uv does not replace the project .venv
+UV_PROJECT_ENVIRONMENT=$(mktemp -d) uv run --extra dev --python 3.11 pytest
 
 # Run a single test
 uv run pytest tests/test_version.py::test_package_version_matches_pyproject -v
@@ -44,6 +47,20 @@ Git hooks in `lefthook.yml` run the same checks as CI: lint, format, boundaries,
 `tach.toml` is the source of truth for allowed imports; change it in the same PR as the code. Keep `fastapi_oauth_server/` flat: no sub-packages, no `utils`/`helpers` modules; put code in the module that owns the concern. Complexity, module length (1,500 lines), and `typing.Any` are capped by ruff and `scripts/check-module-length.sh`: split code instead of adding `# noqa` or raising a cap.
 
 - **_version.py**: the package version; `tests/test_version.py` fails when it differs from `pyproject.toml`.
+- **constants.py**: wire-string enums for grant types, authentication methods, error codes, and endpoints.
+- **crypto.py**: random ids, token hashing, PKCE checks, and HS256 and RS256 token signing and verification.
+- **models.py**: Pydantic records (clients, grants, refresh tokens), access-token claims, and the UTC clock.
+- **errors.py**: `OAuthError`, fixed error descriptions, JSON and HTML error responses, and the hook wrapper.
+- **stores.py**: store contracts for clients, grants, and ephemeral values, with in-memory implementations.
+- **redis_store.py**: the Redis-backed ephemeral store, importing `redis` only when bound.
+- **config.py**: configuration objects, hook types, and the single validation step that raises `ValueError`.
+- **redirects.py**: redirect URI validation, matching, and building.
+- **metadata.py**: the authorization-server metadata document, derived from validated settings.
+- **cimd.py**: client metadata documents, address vetting, pinned fetch, cache, and client resolution.
+- **registration.py**: the dynamic client registration handler.
+- **authorize.py**: the authorize endpoint and the consent details and decision handlers.
+- **tokens.py**: the token and revocation endpoints and access-token decoding.
+- **server.py**: `OAuthServer`, router assembly, and the shared route wrapper.
 - **__init__.py**: the public API; every public symbol is imported here and listed in `__all__`.
 
 Add each new module to this list and to `tach.toml` when it is created.
@@ -67,7 +84,7 @@ Add each new module to this list and to `tach.toml` when it is created.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
 - Write flat `test_verb_noun_scenario` functions (no test classes) and name fixtures with `@pytest.fixture(name=...)`.
 - Bug fixes start with a failing regression test.
-- Conformance: the official suite's authorization-server scenarios run from the first endpoint onward. `conformance/` does not exist yet; when added, its baseline of expected failures starts empty and stays empty.
+- Conformance: the official suite's authorization-server scenarios run from the first endpoint onward. `bash conformance/run.sh` (also the CI `conformance` job, which needs Node) starts `conformance/server.py` and runs the suite; its baseline, `conformance/expected-failures.yml`, starts empty and stays empty.
 
 ## Changelog and Releases
 

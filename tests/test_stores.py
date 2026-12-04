@@ -1,0 +1,1296 @@
+"""Unit tests for records, the clock, and the in-memory stores."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import re
+import socket
+import subprocess
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+
+import httpx2
+import pytest
+import pytest_asyncio
+from fakeredis import FakeAsyncRedis, FakeServer
+from fastapi import FastAPI
+from pydantic import ValidationError
+
+from fastapi_oauth_server import ClientMetadataConfig, MetadataResponse, OAuthServer, stores
+from fastapi_oauth_server.cimd import fetch_client_document
+from fastapi_oauth_server.constants import AuthMethod, GrantType
+from fastapi_oauth_server.crypto import hash_token
+from fastapi_oauth_server.models import (
+    EPHEMERAL_LIFETIME,
+    AccessTokenClaims,
+    AuthorizationCode,
+    CachedClientMetadata,
+    ClientRecord,
+    GrantRecord,
+    PendingAuthorization,
+    RefreshTokenRecord,
+    parse_record,
+    serialize_record,
+    utc_now,
+)
+from fastapi_oauth_server.redis_store import RedisEphemeralStore
+from fastapi_oauth_server.stores import (
+    ClientStore,
+    EphemeralStore,
+    GrantStore,
+    InMemoryClientStore,
+    InMemoryEphemeralStore,
+    InMemoryGrantStore,
+    code_grant_key,
+    code_key,
+    pending_key,
+    warn_in_memory_stores,
+)
+from tests.conftest import ServerKwargs
+
+
+def _client(client_id: str = "c1", **overrides: object) -> ClientRecord:
+    fields: dict[str, object] = {"client_id": client_id, "redirect_uris": ["https://app.test/cb"]}
+    fields.update(overrides)
+    return ClientRecord.model_validate(fields)
+
+
+def _refresh(token_hash: str = "h1", grant_id: str = "g1", **overrides: object) -> RefreshTokenRecord:
+    fields: dict[str, object] = {
+        "token_hash": token_hash,
+        "grant_id": grant_id,
+        "family_id": "f1",
+        "expires_at": utc_now() + timedelta(days=1),
+    }
+    fields.update(overrides)
+    return RefreshTokenRecord.model_validate(fields)
+
+
+@pytest.fixture(name="client_store")
+def client_store_fixture() -> InMemoryClientStore:
+    return InMemoryClientStore()
+
+
+@pytest.fixture(name="grant_store")
+def grant_store_fixture() -> InMemoryGrantStore:
+    return InMemoryGrantStore()
+
+
+@pytest.fixture(name="ephemeral_store")
+def ephemeral_store_fixture() -> InMemoryEphemeralStore:
+    return InMemoryEphemeralStore()
+
+
+@pytest.mark.unit
+def test_code_grant_key_is_hashed_and_distinct_from_code_key() -> None:
+    key = code_grant_key("abc")
+
+    assert key == f"codegrant:{hashlib.sha256(b'abc').hexdigest()}"
+    assert "abc" not in key
+    assert key != code_key("abc")
+
+
+@pytest.mark.unit
+def test_hash_token_returns_lowercase_hex_sha256_of_utf8() -> None:
+    token = "tökën"
+
+    result = hash_token(token)
+
+    assert result == hashlib.sha256(token.encode("utf-8")).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{64}", result)
+
+
+@pytest.mark.unit
+def test_code_key_is_namespaced_lowercase_hex_sha256_of_code() -> None:
+    key = code_key("abc")
+
+    assert key == f"code:{hashlib.sha256(b'abc').hexdigest()}"
+    assert "abc" not in key
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides",
+    [{"application_type": "service"}, {"logo_uri": "http://app.test/logo.png"}, {"client_uri": "ftp://app.test"}],
+)
+def test_create_client_record_rejects_invalid_type_and_non_https_urls(overrides: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        _client("c1", **overrides)
+
+
+@pytest.mark.unit
+def test_create_client_record_accepts_native_type_and_https_urls() -> None:
+    record = _client(
+        "c1", application_type="native", logo_uri="https://app.test/logo.png", client_uri="https://app.test"
+    )
+
+    assert record.application_type == "native"
+    assert record.logo_uri == "https://app.test/logo.png"
+
+
+@pytest.mark.unit
+def test_create_client_record_applies_defaults() -> None:
+    client = _client()
+
+    assert client.token_endpoint_auth_method == AuthMethod.NONE
+    assert client.grant_types == [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]
+    assert client.claimed is True
+    assert client.disabled is False
+    assert client.scope is None
+    assert client.created_at.utcoffset() == timedelta(0)
+
+
+@pytest.mark.unit
+def test_create_client_record_rejects_invalid_fields() -> None:
+    with pytest.raises(ValueError):
+        _client(client_id="")
+    with pytest.raises(ValueError):
+        _client(client_id="x" * 256)
+    with pytest.raises(ValueError):
+        _client(redirect_uris=[])
+    with pytest.raises(ValueError):
+        _client(redirect_uris=[f"https://a.test/{i}" for i in range(11)])
+
+
+@pytest.mark.unit
+def test_normalize_datetime_converts_to_utc_and_rejects_naive() -> None:
+    plus_two = timezone(timedelta(hours=2))
+
+    client = _client(created_at=datetime(2030, 1, 1, 12, 0, tzinfo=plus_two))
+
+    assert client.created_at == datetime(2030, 1, 1, 10, 0, tzinfo=UTC)
+    assert client.created_at.utcoffset() == timedelta(0)
+    with pytest.raises(ValueError):
+        _client(created_at=datetime(2030, 1, 1, 12, 0))
+
+
+@pytest.mark.unit
+def test_utc_now_returns_aware_utc() -> None:
+    assert utc_now().utcoffset() == timedelta(0)
+
+
+@pytest.mark.unit
+def test_create_grant_record_defaults() -> None:
+    grant = GrantRecord(grant_id="g", client_id="c", resource="r", scopes=["a"])
+
+    assert grant.user_id is None
+    assert grant.extra_claims == {}
+    assert grant.created_at.utcoffset() == timedelta(0)
+    assert grant.updated_at.utcoffset() == timedelta(0)
+
+
+@pytest.mark.unit
+def test_create_refresh_record_defaults() -> None:
+    record = _refresh()
+
+    assert record.used_at is None
+    assert record.absolute_expires_at is None
+
+
+@pytest.mark.unit
+def test_access_token_claims_is_plain_dict() -> None:
+    claims = AccessTokenClaims(
+        iss="i", sub="s", aud="a", client_id="c", scope="x y", jti="j", iat=1, exp=2, grant_id="g"
+    )
+
+    assert type(claims) is dict
+    assert claims["scope"] == "x y"
+
+
+@pytest.mark.unit
+def test_ephemeral_lifetime_is_fixed_600_seconds() -> None:
+    assert timedelta(seconds=600) == EPHEMERAL_LIFETIME
+
+
+@pytest.mark.unit
+def test_parse_record_round_trips_ephemeral_records() -> None:
+    pending = PendingAuthorization(client_id="c", code_challenge="x" * 43, scopes=["a"], resource="r")
+    code = AuthorizationCode(
+        client_id="c", code_challenge="x" * 43, scopes=["a"], resource="r", hook_values={"k": [1, "v"]}
+    )
+    cached = CachedClientMetadata(document={"client_id": "u"}, expires_at=utc_now())
+
+    assert parse_record(PendingAuthorization, serialize_record(pending)) == pending
+    assert parse_record(AuthorizationCode, serialize_record(code)) == code
+    assert parse_record(CachedClientMetadata, serialize_record(cached)) == cached
+    assert pending.redirect_uri is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [None, "", "not json", "[]", '{"client_id": 5}', '{"unrelated": true}'])
+def test_parse_record_returns_none_for_unreadable_value(value: str | None) -> None:
+    assert parse_record(PendingAuthorization, value) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("store_type", [ClientStore, GrantStore, EphemeralStore])
+def test_instantiate_abstract_store_raises_type_error(store_type: type) -> None:
+    with pytest.raises(TypeError):
+        store_type()
+
+
+@pytest.mark.unit
+def test_instantiate_store_missing_method_raises_type_error() -> None:
+    class IncompleteEphemeralStore(EphemeralStore):
+        async def set(self, key: str, value: str, ttl: timedelta) -> None:
+            return None
+
+        async def get(self, key: str) -> str | None:
+            return None
+
+    with pytest.raises(TypeError):
+        IncompleteEphemeralStore()  # ty: ignore[abstract-method-in-instantiation]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_client_returns_none_when_absent(client_store: InMemoryClientStore) -> None:
+    assert await client_store.get_client("missing") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_client_stores_record_and_verifies_secret(client_store: InMemoryClientStore) -> None:
+    await client_store.create_client(_client(), "s3cret")
+
+    stored = await client_store.get_client("c1")
+    assert stored is not None
+    assert stored.client_id == "c1"
+    assert stored.redirect_uris == ["https://app.test/cb"]
+    assert await client_store.verify_client_secret("c1", "s3cret") is True
+    assert await client_store.verify_client_secret("c1", "wrong") is False
+    assert await client_store.verify_client_secret("missing", "s3cret") is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_verify_client_secret_false_for_client_without_secret(client_store: InMemoryClientStore) -> None:
+    await client_store.create_client(_client(), None)
+
+    assert await client_store.verify_client_secret("c1", "") is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_client_never_keeps_plaintext_secret(client_store: InMemoryClientStore) -> None:
+    secret = "plaintext-secret-value"
+
+    await client_store.create_client(_client(), secret)
+
+    assert secret not in repr(vars(client_store))
+    assert hash_token(secret) in client_store._secret_hashes.values()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mark_client_claimed_is_idempotent(client_store: InMemoryClientStore) -> None:
+    await client_store.create_client(_client(claimed=False), None)
+
+    await client_store.mark_client_claimed("c1")
+    await client_store.mark_client_claimed("c1")
+    await client_store.mark_client_claimed("missing")
+
+    stored = await client_store.get_client("c1")
+    assert stored is not None
+    assert stored.claimed is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_client_is_idempotent_and_drops_secret(client_store: InMemoryClientStore) -> None:
+    client_store.add(_client(), "s")
+
+    await client_store.delete_client("c1")
+    await client_store.delete_client("c1")
+
+    assert await client_store.get_client("c1") is None
+    assert await client_store.verify_client_secret("c1", "s") is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_client_purges_expired_unclaimed_clients(frozen_clock: list[datetime]) -> None:
+    store = InMemoryClientStore(unclaimed_lifetime=timedelta(hours=1))
+    await store.create_client(_client("old-unclaimed", claimed=False), "s")
+    await store.create_client(_client("old-claimed"), None)
+    frozen_clock[0] += timedelta(hours=2)
+    await store.create_client(_client("fresh", claimed=False), None)
+
+    assert await store.get_client("old-unclaimed") is None
+    assert await store.verify_client_secret("old-unclaimed", "s") is False
+    assert await store.get_client("old-claimed") is not None
+    assert await store.get_client("fresh") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_client_keeps_unclaimed_client_within_default_lifetime(frozen_clock: list[datetime]) -> None:
+    store = InMemoryClientStore()
+    await store.create_client(_client("a", claimed=False), None)
+    frozen_clock[0] += timedelta(hours=23)
+
+    await store.create_client(_client("b"), None)
+
+    assert await store.get_client("a") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_client_sweeps_expired_unclaimed_clients_once_per_interval(
+    frozen_clock: list[datetime],
+) -> None:
+    store = InMemoryClientStore(unclaimed_lifetime=timedelta(hours=1))
+    store.add(_client("seed"))
+    store.add(_client("stale", claimed=False, created_at=utc_now() - timedelta(hours=2)))
+
+    assert await store.get_client("stale") is not None
+    frozen_clock[0] += timedelta(seconds=61)
+    store.add(_client("later"))
+
+    assert await store.get_client("stale") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lifetime", [timedelta(0), timedelta(seconds=-1)])
+def test_create_client_store_rejects_non_positive_unclaimed_lifetime(lifetime: timedelta) -> None:
+    with pytest.raises(ValueError, match="unclaimed_lifetime"):
+        InMemoryClientStore(unclaimed_lifetime=lifetime)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_client_refuses_existing_client_id(client_store: InMemoryClientStore) -> None:
+    await client_store.create_client(_client("c1", client_name="first"), "secret")
+
+    with pytest.raises(ValueError, match="already exists"):
+        await client_store.create_client(_client("c1", client_name="second"), None)
+
+    stored = await client_store.get_client("c1")
+    assert stored is not None
+    assert stored.client_name == "first"
+    assert await client_store.verify_client_secret("c1", "secret") is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_replaces_existing_client_id(client_store: InMemoryClientStore) -> None:
+    client_store.add(_client("c1", client_name="first"), "secret")
+
+    client_store.add(_client("c1", client_name="second"))
+
+    stored = await client_store.get_client("c1")
+    assert stored is not None
+    assert stored.client_name == "second"
+    assert await client_store.verify_client_secret("c1", "secret") is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_upsert_grant_creates_then_updates_keeping_grant_id(grant_store: InMemoryGrantStore) -> None:
+    first = await grant_store.upsert_grant("u", "c", "r", ["a"], {"k": 1})
+    second = await grant_store.upsert_grant("u", "c", "r", ["a", "b"], {"k": 2})
+
+    assert second.grant_id == first.grant_id
+    assert second.scopes == ["a", "b"]
+    assert second.extra_claims == {"k": 2}
+    assert second.created_at == first.created_at
+    assert second.updated_at >= first.updated_at
+    other = await grant_store.upsert_grant(None, "c", "r", ["a"], {})
+    assert other.grant_id != first.grant_id
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_find_and_get_grant_return_stored_grant(grant_store: InMemoryGrantStore) -> None:
+    grant = await grant_store.upsert_grant(None, "c", "r", ["a"], {})
+
+    assert await grant_store.get_grant(grant.grant_id) == grant
+    assert await grant_store.find_grant(None, "c", "r") == grant
+    assert await grant_store.find_grant("u", "c", "r") is None
+    assert await grant_store.get_grant("missing") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_upsert_grant_concurrent_calls_yield_one_grant(grant_store: InMemoryGrantStore) -> None:
+    grants = await asyncio.gather(*(grant_store.upsert_grant("u", "c", "r", ["a"], {}) for _ in range(50)))
+
+    assert len({g.grant_id for g in grants}) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_grant_cascades_to_refresh_tokens(grant_store: InMemoryGrantStore) -> None:
+    grant = await grant_store.upsert_grant("u", "c", "r", ["a"], {})
+    keep = await grant_store.upsert_grant("u2", "c", "r", ["a"], {})
+    await grant_store.add_refresh_token(_refresh("h1", grant.grant_id))
+    await grant_store.add_refresh_token(_refresh("h2", grant.grant_id))
+    await grant_store.add_refresh_token(_refresh("h3", keep.grant_id))
+
+    await grant_store.delete_grant(grant.grant_id)
+    await grant_store.delete_grant(grant.grant_id)
+
+    assert await grant_store.get_grant(grant.grant_id) is None
+    assert await grant_store.find_grant("u", "c", "r") is None
+    assert await grant_store.get_refresh_token("h1") is None
+    assert await grant_store.get_refresh_token("h2") is None
+    assert await grant_store.get_refresh_token("h3") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_grant_leaves_other_grants_tokens_indexed(grant_store: InMemoryGrantStore) -> None:
+    await grant_store.add_refresh_token(_refresh("h1", "g1"))
+    await grant_store.add_refresh_token(_refresh("h2", "g2"))
+
+    await grant_store.delete_grant("g1")
+    await grant_store.add_refresh_token(_refresh("h3", "g2"))
+    await grant_store.delete_grant("g2")
+
+    assert grant_store._refresh_tokens == {}
+    assert grant_store._token_hashes_by_grant == {}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_refresh_token_drops_expired_tokens_of_same_grant_only(
+    grant_store: InMemoryGrantStore, frozen_clock: list[datetime]
+) -> None:
+    soon = utc_now() + timedelta(minutes=1)
+    await grant_store.add_refresh_token(_refresh("idle", "g1", expires_at=soon))
+    await grant_store.add_refresh_token(_refresh("capped", "g1", absolute_expires_at=soon))
+    await grant_store.add_refresh_token(_refresh("other", "g2", expires_at=soon))
+    frozen_clock[0] += timedelta(minutes=2)
+
+    await grant_store.add_refresh_token(_refresh("new", "g1", expires_at=utc_now() + timedelta(days=1)))
+
+    assert await grant_store.get_refresh_token("idle") is None
+    assert await grant_store.get_refresh_token("capped") is None
+    assert await grant_store.get_refresh_token("new") is not None
+    assert await grant_store.get_refresh_token("other") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_refresh_token_keeps_used_unexpired_token_for_reuse_detection(
+    grant_store: InMemoryGrantStore,
+) -> None:
+    await grant_store.add_refresh_token(_refresh("used", "g1"))
+    await grant_store.mark_refresh_token_used("used", utc_now())
+
+    await grant_store.add_refresh_token(_refresh("next", "g1"))
+
+    kept = await grant_store.get_refresh_token("used")
+    assert kept is not None
+    assert kept.used_at is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mark_refresh_token_used_rejects_naive_datetime(grant_store: InMemoryGrantStore) -> None:
+    await grant_store.add_refresh_token(_refresh("h1"))
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await grant_store.mark_refresh_token_used("h1", datetime(2030, 1, 1))
+
+    record = await grant_store.get_refresh_token("h1")
+    assert record is not None
+    assert record.used_at is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mark_refresh_token_used_normalizes_to_utc(grant_store: InMemoryGrantStore) -> None:
+    await grant_store.add_refresh_token(_refresh("h1"))
+    used_at = datetime(2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
+
+    await grant_store.mark_refresh_token_used("h1", used_at)
+
+    record = await grant_store.get_refresh_token("h1")
+    assert record is not None
+    assert record.used_at == used_at
+    assert record.used_at.utcoffset() == timedelta(0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_refresh_token_then_get_returns_record(grant_store: InMemoryGrantStore) -> None:
+    record = _refresh()
+
+    await grant_store.add_refresh_token(record)
+
+    assert await grant_store.get_refresh_token("h1") == record
+    assert await grant_store.get_refresh_token("missing") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mark_refresh_token_used_sets_once(grant_store: InMemoryGrantStore) -> None:
+    await grant_store.add_refresh_token(_refresh())
+    used_at = utc_now()
+
+    assert await grant_store.mark_refresh_token_used("h1", used_at) is True
+    assert await grant_store.mark_refresh_token_used("h1", utc_now() + timedelta(seconds=5)) is False
+    assert await grant_store.mark_refresh_token_used("missing", used_at) is False
+    stored = await grant_store.get_refresh_token("h1")
+    assert stored is not None
+    assert stored.used_at == used_at
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mark_refresh_token_used_concurrent_calls_yield_one_true(grant_store: InMemoryGrantStore) -> None:
+    await grant_store.add_refresh_token(_refresh())
+
+    results = await asyncio.gather(*(grant_store.mark_refresh_token_used("h1", utc_now()) for _ in range(50)))
+
+    assert results.count(True) == 1
+    assert results.count(False) == 49
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_ephemeral_overwrites_and_get_reads(ephemeral_store: InMemoryEphemeralStore) -> None:
+    await ephemeral_store.set("k", "v1", timedelta(seconds=10))
+    await ephemeral_store.set("k", "v2", timedelta(seconds=10))
+
+    assert await ephemeral_store.get("k") == "v2"
+    assert await ephemeral_store.get("missing") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_ephemeral_returns_none_after_ttl(
+    ephemeral_store: InMemoryEphemeralStore, frozen_clock: list[datetime]
+) -> None:
+    await ephemeral_store.set("k", "v", timedelta(seconds=10))
+    await ephemeral_store.set("k2", "v", timedelta(seconds=10))
+    frozen_clock[0] += timedelta(seconds=11)
+
+    assert await ephemeral_store.get("k") is None
+    assert await ephemeral_store.get_and_delete("k2") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_ephemeral_sweeps_expired_entries_when_threshold_is_crossed(
+    monkeypatch: pytest.MonkeyPatch, frozen_clock: list[datetime]
+) -> None:
+    monkeypatch.setattr(stores, "_EPHEMERAL_SWEEP_FLOOR", 3)
+    store = InMemoryEphemeralStore()
+    for index in range(3):
+        await store.set(f"old{index}", "v", timedelta(seconds=1))
+    frozen_clock[0] += timedelta(seconds=5)
+
+    await store.set("new", "v", timedelta(seconds=1))
+
+    assert list(store._entries) == ["new"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_ephemeral_does_not_sweep_below_threshold(
+    ephemeral_store: InMemoryEphemeralStore, frozen_clock: list[datetime]
+) -> None:
+    await ephemeral_store.set("old", "v", timedelta(seconds=1))
+    frozen_clock[0] += timedelta(seconds=5)
+
+    await ephemeral_store.set("new", "v", timedelta(seconds=1))
+
+    assert await ephemeral_store.get("old") is None
+    assert await ephemeral_store.get("new") == "v"
+    assert set(ephemeral_store._entries) <= {"old", "new"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [timedelta(0), timedelta(seconds=-30), timedelta(milliseconds=10)])
+async def test_set_ephemeral_raises_short_ttl_to_one_second(
+    ephemeral_store: InMemoryEphemeralStore, frozen_clock: list[datetime], ttl: timedelta
+) -> None:
+    await ephemeral_store.set("k", "v", ttl)
+    assert await ephemeral_store.get("k") == "v"
+    frozen_clock[0] += timedelta(seconds=1)
+
+    assert await ephemeral_store.get("k") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_if_absent_raises_non_positive_ttl_to_one_second(
+    ephemeral_store: InMemoryEphemeralStore, frozen_clock: list[datetime]
+) -> None:
+    stored = await ephemeral_store.set_if_absent("k", "v", timedelta(seconds=-5))
+
+    assert stored is True
+    assert await ephemeral_store.get("k") == "v"
+    assert await ephemeral_store.set_if_absent("k", "other", timedelta(seconds=-5)) is False
+    frozen_clock[0] += timedelta(seconds=1)
+    assert await ephemeral_store.set_if_absent("k", "again", timedelta(seconds=1)) is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_and_delete_removes_value(ephemeral_store: InMemoryEphemeralStore) -> None:
+    await ephemeral_store.set("k", "v", timedelta(seconds=10))
+
+    assert await ephemeral_store.get_and_delete("k") == "v"
+    assert await ephemeral_store.get_and_delete("k") is None
+    assert await ephemeral_store.get("k") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_and_delete_concurrent_calls_yield_one_value(ephemeral_store: InMemoryEphemeralStore) -> None:
+    await ephemeral_store.set("k", "v", timedelta(seconds=10))
+
+    results = await asyncio.gather(*(ephemeral_store.get_and_delete("k") for _ in range(50)))
+
+    assert [r for r in results if r is not None] == ["v"]
+
+
+@pytest.fixture(name="reset_warning")
+def reset_warning_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stores, "_in_memory_warned", False)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("reset_warning")
+def test_warn_in_memory_stores_logs_once_across_calls(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="fastapi_oauth_server.stores"):
+        warn_in_memory_stores()
+        warn_in_memory_stores()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "lost on restart" in warnings[0].getMessage()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_patching_models_clock_alone_moves_store_expiry_and_record_defaults(
+    frozen_clock: list[datetime], ephemeral_store: InMemoryEphemeralStore
+) -> None:
+    start = frozen_clock[0]
+    await ephemeral_store.set("k", "v", timedelta(seconds=10))
+    first = _client("c-first")
+    frozen_clock[0] += timedelta(seconds=11)
+    second = _client("c-second")
+
+    assert await ephemeral_store.get("k") is None
+    assert first.created_at == start
+    assert second.created_at == start + timedelta(seconds=11)
+
+
+@pytest.fixture(name="fake_server")
+def fake_server_fixture() -> FakeServer:
+    return FakeServer()
+
+
+@pytest.fixture(name="redis_client")
+def redis_client_fixture(fake_server: FakeServer) -> FakeAsyncRedis:
+    return FakeAsyncRedis(server=fake_server, decode_responses=True)
+
+
+@pytest.fixture(name="redis_store")
+def redis_store_fixture(redis_client: FakeAsyncRedis) -> RedisEphemeralStore:
+    store = RedisEphemeralStore(redis_client)
+    store.bind()
+    return store
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_sets_gets_and_deletes_value(redis_store: RedisEphemeralStore) -> None:
+    await redis_store.set("k", "v", timedelta(seconds=60))
+
+    assert await redis_store.get("k") == "v"
+    assert await redis_store.get_and_delete("k") == "v"
+    assert await redis_store.get("k") is None
+    assert await redis_store.get_and_delete("k") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_set_overwrites_existing_value(redis_store: RedisEphemeralStore) -> None:
+    await redis_store.set("k", "one", timedelta(seconds=60))
+    await redis_store.set("k", "two", timedelta(seconds=60))
+
+    assert await redis_store.get("k") == "two"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_applies_ttl_and_key_prefix(
+    redis_store: RedisEphemeralStore, redis_client: FakeAsyncRedis
+) -> None:
+    await redis_store.set("k", "v", timedelta(seconds=90))
+
+    assert await redis_client.ttl("fastapi-oauth-server:k") in range(1, 91)
+    assert await redis_client.get("k") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_rounds_subsecond_ttl_up_to_one_second(
+    redis_store: RedisEphemeralStore, redis_client: FakeAsyncRedis
+) -> None:
+    await redis_store.set("k", "v", timedelta(milliseconds=10))
+
+    assert await redis_client.ttl("fastapi-oauth-server:k") == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_uses_custom_key_prefix(redis_client: FakeAsyncRedis) -> None:
+    store = RedisEphemeralStore(redis_client, key_prefix="custom:")
+    store.bind()
+
+    await store.set("k", "v", timedelta(seconds=60))
+
+    assert await redis_client.get("custom:k") == "v"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_decodes_bytes_from_client(fake_server: FakeServer) -> None:
+    store = RedisEphemeralStore(FakeAsyncRedis(server=fake_server))
+    store.bind()
+    await store.set("k", "v", timedelta(seconds=60))
+
+    assert await store.get("k") == "v"
+    assert await store.get_and_delete("k") == "v"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_concurrent_get_and_delete_yields_one_value(redis_store: RedisEphemeralStore) -> None:
+    await redis_store.set("code", "secret", timedelta(seconds=60))
+
+    results = await asyncio.gather(*(redis_store.get_and_delete("code") for _ in range(50)))
+
+    assert [r for r in results if r is not None] == ["secret"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_value_survives_second_instance_on_same_server(
+    redis_store: RedisEphemeralStore, fake_server: FakeServer
+) -> None:
+    await redis_store.set("k", "v", timedelta(seconds=60))
+    second = RedisEphemeralStore(FakeAsyncRedis(server=fake_server, decode_responses=True))
+    second.bind()
+
+    assert await second.get("k") == "v"
+
+
+@pytest.mark.unit
+def test_redis_store_construction_does_not_import_redis() -> None:
+    code = (
+        "import sys; from fastapi_oauth_server.redis_store import RedisEphemeralStore; "
+        "RedisEphemeralStore('redis://localhost:6379/0'); "
+        "sys.exit(1 if 'redis' in sys.modules else 0)"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], check=False)
+
+    assert result.returncode == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_bind_creates_client_from_url(
+    monkeypatch: pytest.MonkeyPatch, fake_server: FakeServer
+) -> None:
+    urls: list[str] = []
+
+    def from_url(url: str, **_options: object) -> FakeAsyncRedis:
+        urls.append(url)
+        return FakeAsyncRedis(server=fake_server, decode_responses=True)
+
+    monkeypatch.setattr("redis.asyncio.from_url", from_url)
+    store = RedisEphemeralStore("redis://localhost:6379/0")
+
+    store.bind()
+    store.bind()
+    await store.set("k", "v", timedelta(seconds=30))
+
+    assert urls == ["redis://localhost:6379/0"]
+    assert await store.get("k") == "v"
+
+
+@pytest.mark.unit
+def test_redis_store_bind_raises_type_error_without_url_source(redis_store: RedisEphemeralStore) -> None:
+    redis_store._client = None
+
+    with pytest.raises(TypeError, match="no URL"):
+        redis_store.bind()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_use_before_bind_raises_runtime_error() -> None:
+    store = RedisEphemeralStore("redis://localhost:6379/0")
+
+    with pytest.raises(RuntimeError, match="not bound"):
+        await store.get("k")
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("reset_warning")
+def test_oauth_server_logs_one_in_memory_warning_for_two_default_servers(
+    caplog: pytest.LogCaptureFixture, server_kwargs: ServerKwargs
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="fastapi_oauth_server.stores"):
+        OAuthServer(**server_kwargs)
+        OAuthServer(**server_kwargs)
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "clients and grants are lost on restart" in warnings[0].getMessage()
+
+
+_AUTHORIZE = "/oauth/authorize"
+_DETAILS = "/oauth/authorize/requests/"
+_DECISION = "/oauth/authorize/decision"
+_TOKEN = "/oauth/token"
+_REVOKE = "/oauth/revoke"
+_REDIRECT = "https://app.example.com/cb"
+_RESOURCE = "https://api.example.com/mcp"
+_VERIFIER = "v" * 43
+_CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(_VERIFIER.encode()).digest()).rstrip(b"=").decode()
+_DOCUMENT_URL = "https://client.example.com/metadata.json"
+_PUBLIC_IP = "93.184.216.34"
+_CONCURRENCY = 50
+
+
+class _IgnoringTtlEphemeralStore(EphemeralStore):
+    """An app store that never expires anything on its own."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    async def set(self, key: str, value: str, ttl: timedelta) -> None:
+        self.values[key] = value
+
+    async def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    async def get_and_delete(self, key: str) -> str | None:
+        return self.values.pop(key, None)
+
+    async def set_if_absent(self, key: str, value: str, ttl: timedelta) -> bool:
+        if key in self.values:
+            return False
+        self.values[key] = value
+        return True
+
+
+class _SpyGrantStore(InMemoryGrantStore):
+    """A grant store that records the name of every write call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    async def upsert_grant(
+        self, user_id: str | None, client_id: str, resource: str, scopes: list[str], extra_claims: dict[str, object]
+    ) -> GrantRecord:
+        self.calls.append("upsert_grant")
+        return await super().upsert_grant(user_id, client_id, resource, scopes, extra_claims)
+
+    async def delete_grant(self, grant_id: str) -> None:
+        self.calls.append("delete_grant")
+        await super().delete_grant(grant_id)
+
+
+class _YieldingGrantStore(InMemoryGrantStore):
+    """A grant store that yields to the event loop before every method, like a networked store."""
+
+    async def get_grant(self, grant_id: str) -> GrantRecord | None:
+        await asyncio.sleep(0)
+        return await super().get_grant(grant_id)
+
+    async def find_grant(self, user_id: str | None, client_id: str, resource: str) -> GrantRecord | None:
+        await asyncio.sleep(0)
+        return await super().find_grant(user_id, client_id, resource)
+
+    async def upsert_grant(
+        self, user_id: str | None, client_id: str, resource: str, scopes: list[str], extra_claims: dict[str, object]
+    ) -> GrantRecord:
+        await asyncio.sleep(0)
+        return await super().upsert_grant(user_id, client_id, resource, scopes, extra_claims)
+
+    async def delete_grant(self, grant_id: str) -> None:
+        await asyncio.sleep(0)
+        await super().delete_grant(grant_id)
+
+    async def add_refresh_token(self, record: RefreshTokenRecord) -> None:
+        await asyncio.sleep(0)
+        await super().add_refresh_token(record)
+
+    async def get_refresh_token(self, token_hash: str) -> RefreshTokenRecord | None:
+        await asyncio.sleep(0)
+        return await super().get_refresh_token(token_hash)
+
+    async def mark_refresh_token_used(self, token_hash: str, used_at: datetime) -> bool:
+        await asyncio.sleep(0)
+        return await super().mark_refresh_token_used(token_hash, used_at)
+
+
+def _preregistered_clients() -> InMemoryClientStore:
+    store = InMemoryClientStore()
+    store.add(_client("c1", redirect_uris=[_REDIRECT]))
+    return store
+
+
+def _http(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    **stores_in_use: object,
+) -> httpx2.AsyncClient:
+    return make_client(make_app(scopes={"read": "Read"}, **stores_in_use))
+
+
+async def _start_request(http: httpx2.AsyncClient) -> str:
+    params = {
+        "response_type": "code",
+        "client_id": "c1",
+        "redirect_uri": _REDIRECT,
+        "code_challenge": _CHALLENGE,
+        "code_challenge_method": "S256",
+    }
+    started = await http.get(_AUTHORIZE, params=params)
+    assert started.status_code == 302
+    return parse_qs(urlsplit(started.headers["location"]).query)["request_id"][0]
+
+
+async def _approve(http: httpx2.AsyncClient, request_id: str) -> str:
+    assert (await http.get(f"{_DETAILS}{request_id}")).status_code == 200
+    body = {"request_id": request_id, "approved": True, "scopes": None}
+    decision = await http.post(_DECISION, json=body)
+    assert decision.status_code == 200
+    return parse_qs(urlsplit(decision.json()["redirect_url"]).query)["code"][0]
+
+
+def _exchange_form(code: str) -> dict[str, str]:
+    return {
+        "grant_type": "authorization_code",
+        "code": code,
+        "code_verifier": _VERIFIER,
+        "redirect_uri": _REDIRECT,
+        "client_id": "c1",
+    }
+
+
+def _refresh_form(token: object) -> dict[str, str]:
+    return {"grant_type": "refresh_token", "refresh_token": str(token), "client_id": "c1"}
+
+
+@pytest.fixture(name="variant_store", params=["memory", "redis"])
+def variant_store_fixture(request: pytest.FixtureRequest, fake_server: FakeServer) -> EphemeralStore:
+    if request.param == "memory":
+        return InMemoryEphemeralStore()
+    store = RedisEphemeralStore(FakeAsyncRedis(server=fake_server, decode_responses=True))
+    store.bind()
+    return store
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_exchange_code_concurrently_yields_exactly_one_success(
+    variant_store: EphemeralStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), ephemeral_store=variant_store)
+    code = await _approve(http, await _start_request(http))
+
+    responses = await asyncio.gather(*(http.post(_TOKEN, data=_exchange_form(code)) for _ in range(_CONCURRENCY)))
+
+    assert [r.status_code for r in responses].count(200) == 1
+    assert {r.json()["error"] for r in responses if r.status_code != 200} == {"invalid_grant"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refresh_token_concurrently_yields_one_new_pair_and_deletes_grant(
+    make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    grants = _YieldingGrantStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), grant_store=grants)
+    code = await _approve(http, await _start_request(http))
+    first = (await http.post(_TOKEN, data=_exchange_form(code))).json()
+    grant_id = next(iter(grants._grants))
+
+    responses = await asyncio.gather(
+        *(http.post(_TOKEN, data=_refresh_form(first["refresh_token"])) for _ in range(_CONCURRENCY))
+    )
+
+    successes = [r for r in responses if r.status_code == 200]
+    assert len(successes) <= 1
+    assert {r.json()["error"] for r in responses if r.status_code != 200} == {"invalid_grant"}
+    assert await grants.get_grant(grant_id) is None
+    assert grants._refresh_tokens == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pending_request_written_by_one_server_is_usable_through_another(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    fake_server: FakeServer,
+) -> None:
+    clients, grants = _preregistered_clients(), InMemoryGrantStore()
+    first = _http(make_app, make_client, client_store=clients, grant_store=grants, ephemeral_store=_redis(fake_server))
+    second = _http(make_app, make_client, client_store=clients, grant_store=grants, ephemeral_store=_redis(fake_server))
+
+    code = await _approve(second, await _start_request(first))
+
+    assert (await second.post(_TOKEN, data=_exchange_form(code))).status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorization_code_written_by_one_server_is_usable_through_another(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    fake_server: FakeServer,
+) -> None:
+    clients, grants = _preregistered_clients(), InMemoryGrantStore()
+    first = _http(make_app, make_client, client_store=clients, grant_store=grants, ephemeral_store=_redis(fake_server))
+    second = _http(make_app, make_client, client_store=clients, grant_store=grants, ephemeral_store=_redis(fake_server))
+    code = await _approve(first, await _start_request(first))
+
+    response = await second.post(_TOKEN, data=_exchange_form(code))
+    replay = await first.post(_TOKEN, data=_exchange_form(code))
+
+    assert response.status_code == 200
+    assert replay.status_code == 400
+
+
+def _redis(fake_server: FakeServer) -> RedisEphemeralStore:
+    store = RedisEphemeralStore(FakeAsyncRedis(server=fake_server, decode_responses=True))
+    store.bind()
+    return store
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_grant_store_receives_upsert_at_exchange_and_delete_at_revocation(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spy = _SpyGrantStore()
+    constructed: list[object] = []
+    original_init = InMemoryGrantStore.__init__
+
+    def counting_init(self: InMemoryGrantStore) -> None:
+        constructed.append(self)
+        original_init(self)
+
+    monkeypatch.setattr(InMemoryGrantStore, "__init__", counting_init)
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), grant_store=spy)
+    code = await _approve(http, await _start_request(http))
+
+    tokens = (await http.post(_TOKEN, data=_exchange_form(code))).json()
+    assert "upsert_grant" in spy.calls
+    assert "delete_grant" not in spy.calls
+    await http.post(_REVOKE, data={"token": tokens["refresh_token"], "client_id": "c1"})
+
+    assert "delete_grant" in spy.calls
+    assert constructed == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_exchange_code_stores_refresh_token_under_sha256_hex_of_token(
+    make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    grants = InMemoryGrantStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), grant_store=grants)
+    code = await _approve(http, await _start_request(http))
+
+    tokens = (await http.post(_TOKEN, data=_exchange_form(code))).json()
+
+    expected = hashlib.sha256(tokens["refresh_token"].encode()).hexdigest()
+    assert list(grants._refresh_tokens) == [expected]
+    assert re.fullmatch(r"[0-9a-f]{64}", expected)
+    assert tokens["refresh_token"] not in repr(grants._refresh_tokens)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_expired_pending_request_is_refused_by_store_that_ignores_ttl(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    frozen_clock: list[datetime],
+) -> None:
+    store = _IgnoringTtlEphemeralStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), ephemeral_store=store)
+    request_id = await _start_request(http)
+    assert pending_key(request_id) in store.values
+
+    frozen_clock[0] += timedelta(seconds=601)
+
+    assert (await http.get(f"{_DETAILS}{request_id}")).status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_expired_code_is_refused_by_store_that_ignores_ttl(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    frozen_clock: list[datetime],
+) -> None:
+    store = _IgnoringTtlEphemeralStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), ephemeral_store=store)
+    code = await _approve(http, await _start_request(http))
+    assert code_key(code) in store.values
+
+    frozen_clock[0] += timedelta(seconds=601)
+    response = await http.post(_TOKEN, data=_exchange_form(code))
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+
+
+@pytest_asyncio.fixture(name="public_dns")
+async def public_dns_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def getaddrinfo(host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, port))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
+async def test_expired_cache_entry_is_refetched_by_store_that_ignores_ttl(frozen_clock: list[datetime]) -> None:
+    fetches: list[str] = []
+    document = {
+        "client_id": _DOCUMENT_URL,
+        "client_name": "Example client",
+        "redirect_uris": ["https://client.example.com/cb"],
+    }
+
+    async def fetch(url: str, address: str) -> MetadataResponse:
+        fetches.append(url)
+        return MetadataResponse(200, json.dumps(document).encode(), "max-age=300")
+
+    config = ClientMetadataConfig(fetch=fetch)
+    store = _IgnoringTtlEphemeralStore()
+    await fetch_client_document(_DOCUMENT_URL, config, store)
+    await fetch_client_document(_DOCUMENT_URL, config, store)
+    assert len(fetches) == 1
+
+    frozen_clock[0] += timedelta(seconds=301)
+    await fetch_client_document(_DOCUMENT_URL, config, store)
+
+    assert len(fetches) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_expired_unclaimed_client_is_refused_by_store_that_never_purges(
+    make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    clients = InMemoryClientStore(unclaimed_lifetime=timedelta(days=365))
+    clients.add(_client("c1", redirect_uris=[_REDIRECT], claimed=False, created_at=utc_now() - timedelta(hours=25)))
+    http = _http(make_app, make_client, client_store=clients)
+
+    response = await http.get(
+        _AUTHORIZE,
+        params={"response_type": "code", "client_id": "c1", "redirect_uri": _REDIRECT, "code_challenge": _CHALLENGE},
+    )
+
+    assert response.status_code == 400
+    assert "location" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_details_refuse_garbage_pending_value_with_unknown_request_response(
+    make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    store = InMemoryEphemeralStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), ephemeral_store=store)
+    await store.set(pending_key("garbled"), "{not json", timedelta(seconds=60))
+
+    response = await http.get(f"{_DETAILS}garbled")
+
+    assert response.status_code == 404
+    assert response.json()["error"] == "invalid_request"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_exchange_refuses_garbage_code_value_with_invalid_grant(
+    make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    store = InMemoryEphemeralStore()
+    http = _http(make_app, make_client, client_store=_preregistered_clients(), ephemeral_store=store)
+    await store.set(code_key("garbled"), "{not json", timedelta(seconds=60))
+
+    response = await http.post(_TOKEN, data=_exchange_form("garbled"))
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_if_absent_stores_once_and_never_overwrites(ephemeral_store: InMemoryEphemeralStore) -> None:
+    first = await ephemeral_store.set_if_absent("k", "one", timedelta(seconds=60))
+    second = await ephemeral_store.set_if_absent("k", "two", timedelta(seconds=60))
+
+    assert (first, second) == (True, False)
+    assert await ephemeral_store.get("k") == "one"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_if_absent_succeeds_again_after_expiry(
+    frozen_clock: list[datetime], ephemeral_store: InMemoryEphemeralStore
+) -> None:
+    await ephemeral_store.set_if_absent("k", "one", timedelta(seconds=10))
+    frozen_clock[0] += timedelta(seconds=11)
+
+    assert await ephemeral_store.set_if_absent("k", "two", timedelta(seconds=10)) is True
+    assert await ephemeral_store.get("k") == "two"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_if_absent_concurrent_calls_yield_one_winner(ephemeral_store: InMemoryEphemeralStore) -> None:
+    results = await asyncio.gather(
+        *(ephemeral_store.set_if_absent("k", str(i), timedelta(seconds=60)) for i in range(50))
+    )
+
+    assert results.count(True) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_set_if_absent_stores_once_with_expiry(
+    redis_store: RedisEphemeralStore, redis_client: FakeAsyncRedis
+) -> None:
+    first = await redis_store.set_if_absent("k", "one", timedelta(seconds=60))
+    second = await redis_store.set_if_absent("k", "two", timedelta(seconds=60))
+
+    assert (first, second) == (True, False)
+    assert await redis_store.get("k") == "one"
+    assert 0 < await redis_client.ttl("fastapi-oauth-server:k") <= 60
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_set_if_absent_concurrent_calls_yield_one_winner(redis_store: RedisEphemeralStore) -> None:
+    results = await asyncio.gather(*(redis_store.set_if_absent("k", str(i), timedelta(seconds=60)) for i in range(50)))
+
+    assert results.count(True) == 1

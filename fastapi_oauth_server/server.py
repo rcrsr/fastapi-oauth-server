@@ -1,0 +1,310 @@
+"""The embedded OAuth server: constructor, router assembly, and the shared route wrapper."""
+
+import logging
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from fastapi_oauth_server.authorize import (
+    build_authorize_handler,
+    build_consent_decision_handler,
+    build_consent_details_handler,
+)
+from fastapi_oauth_server.config import (
+    ApproveRegistrationHook,
+    ClientMetadataConfig,
+    LifetimeConfig,
+    NormalizeScopeHook,
+    OnGrantHook,
+    RateLimitHook,
+    ServerSettings,
+    validate_config,
+)
+from fastapi_oauth_server.constants import Endpoint, ErrorCode
+from fastapi_oauth_server.crypto import build_jwks
+from fastapi_oauth_server.errors import OAuthError, call_bool_hook, error_page, error_response
+from fastapi_oauth_server.metadata import build_metadata
+from fastapi_oauth_server.models import AccessTokenClaims
+from fastapi_oauth_server.registration import build_register_handler
+from fastapi_oauth_server.stores import ClientStore, EphemeralStore, GrantStore, warn_in_memory_stores
+from fastapi_oauth_server.tokens import TokenEndpoint, decode_access_token
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
+logger = logging.getLogger(__name__)
+
+RouteHandler = Callable[[Request], Awaitable[Response]]
+
+
+class _JsonErrorRoute(APIRoute):
+    """A route whose OAuth errors, including those raised by dependencies, render as JSON errors.
+
+    `HTTPException` (Starlette's, and so FastAPI's) and `RequestValidationError` raised by
+    application dependencies pass through unchanged so the application's own handlers render
+    them. Any other exception is logged and becomes a 500 `server_error`.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
+        handler = super().get_route_handler()
+
+        async def route(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except OAuthError as e:
+                return error_response(e)
+            except (StarletteHTTPException, RequestValidationError):
+                raise
+            except Exception:
+                logger.exception("Unexpected error handling %s", self.path_format)
+                return error_response(OAuthError(ErrorCode.SERVER_ERROR, 500))
+
+        return route
+
+
+class OAuthServer:
+    """Embedded OAuth 2.1 authorization server; mount `router` on the application.
+
+    Attributes:
+        settings: The validated settings the server runs on.
+    """
+
+    def __init__(
+        self,
+        *,
+        issuer: str,
+        resources: Sequence[str],
+        signing_key: "str | bytes | RSAPrivateKey",
+        consent_url: str,
+        current_user: Callable[..., str | None] | Callable[..., Awaitable[str | None]],
+        scopes: Mapping[str, str] | None = None,
+        client_store: ClientStore | None = None,
+        grant_store: GrantStore | None = None,
+        ephemeral_store: EphemeralStore | None = None,
+        dynamic_registration: bool = True,
+        client_metadata: ClientMetadataConfig | None = None,
+        lifetimes: LifetimeConfig | None = None,
+        normalize_scope: NormalizeScopeHook | None = None,
+        approve_registration: ApproveRegistrationHook | None = None,
+        on_grant: OnGrantHook | None = None,
+        rate_limit: RateLimitHook | None = None,
+        extra_metadata_paths: Sequence[str] = (),
+    ) -> None:
+        """Validate the configuration and build the router.
+
+        Args:
+            issuer: Issuer URL; HTTPS, or HTTP on a loopback host; no query, fragment, or trailing slash.
+            resources: Accepted resource URLs.
+            signing_key: HS256 secret, or an RSA private key or PEM (needs the `rs256` extra).
+            consent_url: Consent page URL.
+            current_user: FastAPI dependency returning the user id or None; `def` or `async def`.
+            scopes: Scope names mapped to descriptions.
+            client_store: Client store; in-memory when None.
+            grant_store: Grant store; in-memory when None.
+            ephemeral_store: Ephemeral store; in-memory when None.
+            dynamic_registration: Whether to serve the registration endpoint.
+            client_metadata: Enables client metadata documents when set.
+            lifetimes: Token and client lifetimes; defaults when None.
+            normalize_scope: Optional async scope hook.
+            approve_registration: Optional async registration hook.
+            on_grant: Optional async grant hook.
+            rate_limit: Optional async hook called first on every endpoint.
+            extra_metadata_paths: Additional paths that serve the metadata document.
+
+        Raises:
+            ValueError: If an argument is invalid; the message names the argument.
+        """
+        self.settings: ServerSettings = validate_config(
+            issuer=issuer,
+            resources=resources,
+            signing_key=signing_key,
+            consent_url=consent_url,
+            current_user=current_user,
+            scopes=scopes,
+            client_store=client_store,
+            grant_store=grant_store,
+            ephemeral_store=ephemeral_store,
+            dynamic_registration=dynamic_registration,
+            client_metadata=client_metadata,
+            lifetimes=lifetimes,
+            normalize_scope=normalize_scope,
+            approve_registration=approve_registration,
+            on_grant=on_grant,
+            rate_limit=rate_limit,
+            extra_metadata_paths=extra_metadata_paths,
+        )
+        if self.settings.used_in_memory_default:
+            warn_in_memory_stores()
+        self._router = APIRouter()
+        self._token_endpoint = TokenEndpoint(self.settings)
+        self._add_metadata_routes()
+        self._add_registration_routes()
+        self._add_authorize_routes()
+        self._add_consent_routes()
+        self._add_token_routes()
+        self._add_jwks_route()
+
+    @property
+    def router(self) -> APIRouter:
+        """Every route of the server; mount with `app.include_router(oauth.router)`, no prefix."""
+        return self._router
+
+    def _add_route(
+        self,
+        path: str,
+        endpoint: Endpoint,
+        methods: Sequence[str],
+        handler: RouteHandler,
+        *,
+        error_as_page: bool = False,
+    ) -> None:
+        """Register a route that runs the rate-limit hook first and maps failures to error responses.
+
+        Args:
+            path: Route path.
+            endpoint: Endpoint name passed to the rate-limit hook.
+            methods: HTTP methods served.
+            handler: Coroutine taking the raw request and returning a response.
+            error_as_page: Render errors as the HTML error page instead of JSON.
+        """
+
+        async def route(request: Request) -> Response:
+            try:
+                await self._check_rate_limit(request, endpoint)
+                return await handler(request)
+            except OAuthError as e:
+                return _render_error(e, error_as_page)
+            except Exception:
+                logger.exception("Unexpected error handling the %s endpoint", endpoint.value)
+                return _render_error(OAuthError(ErrorCode.SERVER_ERROR, 500), error_as_page)
+
+        self._router.add_api_route(path, route, methods=list(methods), include_in_schema=False)
+
+    async def _check_rate_limit(self, request: Request, endpoint: Endpoint) -> None:
+        rate_limit = self.settings.rate_limit
+        if rate_limit is not None and not await call_bool_hook("rate_limit", rate_limit, request, endpoint):
+            raise OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 429)
+
+    def _add_metadata_routes(self) -> None:
+        document = build_metadata(self.settings)
+
+        async def serve_metadata(request: Request) -> Response:
+            return JSONResponse(document, headers={"Cache-Control": "no-store"})
+
+        for path in self.settings.metadata_paths:
+            self._add_route(path, Endpoint.METADATA, ["GET"], serve_metadata)
+
+    def _add_registration_routes(self) -> None:
+        register_url = self.settings.register_url
+        if register_url is None:
+            return
+        self._add_route(
+            urlsplit(register_url).path,
+            Endpoint.REGISTER,
+            ["POST"],
+            build_register_handler(self.settings),
+        )
+
+    def _add_authorize_routes(self) -> None:
+        self._add_route(
+            urlsplit(self.settings.authorize_url).path,
+            Endpoint.AUTHORIZE,
+            ["GET"],
+            build_authorize_handler(self.settings),
+            error_as_page=True,
+        )
+
+    def _add_token_routes(self) -> None:
+        self._add_route(
+            urlsplit(self.settings.token_url).path,
+            Endpoint.TOKEN,
+            ["POST"],
+            self._token_endpoint.handle,
+        )
+        self._add_route(
+            urlsplit(self.settings.revoke_url).path,
+            Endpoint.REVOKE,
+            ["POST"],
+            self._token_endpoint.handle_revoke,
+        )
+
+    def _add_jwks_route(self) -> None:
+        jwks_url = self.settings.jwks_url
+        if jwks_url is None:
+            return
+        document = build_jwks(self.settings.loaded_key)
+
+        async def serve_jwks(request: Request) -> Response:
+            return JSONResponse(document, headers={"Cache-Control": "no-store"})
+
+        self._add_route(urlsplit(jwks_url).path, Endpoint.JWKS, ["GET"], serve_jwks)
+
+    async def verify_access_token(self, token: str, *, resource: str) -> AccessTokenClaims | None:
+        """Verify an access token for a resource.
+
+        Checks the length bound, the algorithm pinned to the key type, the signature, issuer,
+        audience, and expiry, then reads the grant by its `grant_id` claim and the client from the
+        stores on every call; nothing is cached. A client identified by a metadata-document URL is
+        accepted while documents are enabled; verification never fetches the document.
+
+        Args:
+            token: The presented access token.
+            resource: The resource the token must be issued for; one of the configured resources.
+
+        Returns:
+            The verified claims, or None when the token must not be accepted.
+
+        Raises:
+            ValueError: If `resource` is not a configured resource.
+        """
+        return await decode_access_token(self.settings, token, resource)
+
+    def _add_consent_routes(self) -> None:
+        """Register the pending-request details and decision routes.
+
+        The rate-limit check is a route dependency listed ahead of `current_user`, so it runs first
+        and the application's dependency never runs for a refused request. FastAPI resolves
+        `current_user` with its own sub-dependencies.
+        """
+        settings = self.settings
+        details = build_consent_details_handler(settings)
+        decide = build_consent_decision_handler(settings)
+
+        async def rate_limit(request: Request) -> None:
+            await self._check_rate_limit(request, Endpoint.CONSENT)
+
+        async def route(request_id: str, user: Annotated[object, Depends(settings.current_user)]) -> Response:
+            return await details(request_id, user)
+
+        self._router.add_api_route(
+            f"{urlsplit(settings.consent_details_base_url).path}{{request_id}}",
+            route,
+            methods=["GET"],
+            dependencies=[Depends(rate_limit)],
+            route_class_override=_JsonErrorRoute,
+            include_in_schema=False,
+        )
+
+        async def decision_route(request: Request, user: Annotated[object, Depends(settings.current_user)]) -> Response:
+            return await decide(request, user)
+
+        self._router.add_api_route(
+            urlsplit(settings.decision_url).path,
+            decision_route,
+            methods=["POST"],
+            dependencies=[Depends(rate_limit)],
+            route_class_override=_JsonErrorRoute,
+            include_in_schema=False,
+        )
+
+
+def _render_error(error: OAuthError, as_page: bool) -> Response:
+    if as_page:
+        return error_page(error.code, error.status_code)
+    return error_response(error)
