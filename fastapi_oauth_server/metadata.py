@@ -19,8 +19,8 @@ def build_metadata(settings: ServerSettings, *, advertise_client_credentials: bo
     """Build the authorization server metadata document.
 
     Every URL comes from the configured issuer through the settings, never from a request.
-    `registration_endpoint`, `jwks_uri`, `client_id_metadata_document_supported`, and
-    `scopes_supported` appear only when the matching feature is on.
+    `registration_endpoint`, `jwks_uri`, and `client_id_metadata_document_supported` appear
+    only when the matching feature is on, and `scopes_supported` only when `scopes` is non-empty.
 
     Args:
         settings: The validated server settings.
@@ -65,7 +65,7 @@ def build_resource_metadata(settings: ServerSettings, resource: str) -> Protecte
         resource: The configured resource identifier, emitted verbatim.
 
     Returns:
-        The document; `scopes_supported` is set only when scopes are configured.
+        The document; `scopes_supported` is set only when `scopes` is non-empty.
     """
     return ProtectedResourceMetadata(
         resource=resource,

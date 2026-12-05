@@ -24,7 +24,7 @@ Every response, the JWKS included, carries `Cache-Control: no-store`. Every requ
 
 ### Protected Resource Metadata
 
-The document of a resource (RFC 9728) has these members: `resource` (the configured identifier, verbatim), `authorization_servers` (`[issuer]`), `bearer_methods_supported` (`["header"]`), and `scopes_supported` (the configured scope names, only when `scopes` is set). Every URL derives from the configured resource identifiers.
+The document of a resource (RFC 9728) has these members: `resource` (the configured identifier, verbatim), `authorization_servers` (`[issuer]`), `bearer_methods_supported` (`["header"]`), and `scopes_supported` (the configured scope names, only when `scopes` is non-empty). Every URL derives from the configured resource identifiers.
 
 ### Authorization request
 
@@ -146,7 +146,7 @@ The route guard (`require_token`) answers with a JSON body `{"detail": "<fixed t
 | `code_challenge_methods_supported` | `["S256"]` |
 | `authorization_response_iss_parameter_supported` | `true` |
 | `client_id_metadata_document_supported` | `true`; only when client metadata documents are on |
-| `scopes_supported` | The configured scope names; only when `scopes` is set |
+| `scopes_supported` | The configured scope names; only when `scopes` is non-empty |
 
 Every URL derives from the configured issuer, never from request headers.
 
