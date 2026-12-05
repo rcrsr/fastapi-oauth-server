@@ -8,7 +8,7 @@ Every public symbol of `fastapi_oauth_server`, with its summary and an example. 
 
 Embedded OAuth 2.1 authorization server; mount `router` on the application.
 
-An empty `scopes={}` mapping counts as configured: a `client_credentials` client without a registered scope then has an empty ceiling and every sent scope is refused, and `scopes_supported` is omitted from metadata. The scopes of `require_token` need not be configured, but when a ceiling applies (the client has a registered `scope`, or `scopes` is configured, including an empty `scopes={}`), a machine client can never obtain a scope outside it; with neither set the ceiling is unbounded.
+An empty `scopes={}` mapping counts as configured: a `client_credentials` client without a registered scope then has an empty ceiling and every sent scope is refused, and `scopes_supported` is omitted from metadata. The scopes of `require_token` need not be configured, but a machine client never obtains a scope outside its ceiling, and none without one.
 
 ```python
 from fastapi import FastAPI

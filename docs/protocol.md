@@ -73,7 +73,7 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 |-------|------------|
 | `authorization_code` | `code`, `redirect_uri` (when the request carried one), `code_verifier`, optional `resource` and `scope` |
 | `refresh_token` | `refresh_token`, optional `scope` (a subset of the grant) and `resource` |
-| `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id` |
+| `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id`. A sent `scope` outside the client's ceiling, or any sent `scope` when neither the client `scope` nor `scopes` is set, is `invalid_scope` |
 
 A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up authorization of the same tuple. A client whose registered grant types lack `refresh_token` receives no `refresh_token` in the response.
 

@@ -213,7 +213,8 @@ class TokenEndpoint:
     async def _machine_scopes(self, scope: str | None, client: ClientRecord) -> list[str]:
         """Decide the scopes of a client_credentials request within the client's ceiling.
 
-        The ceiling is the client's registered scopes, else the configured scopes, else unbounded.
+        The ceiling is the client's registered scopes, else the configured scopes, else no ceiling:
+        a sent scope is refused with invalid_scope before the hook runs.
         An empty `scopes={}` mapping counts as configured and gives an empty ceiling, so a client
         without registered scopes has every requested scope refused, as the authorize endpoint does.
         An omitted or blank `scope` yields the client's registered scopes, de-duplicated in
@@ -225,12 +226,12 @@ class TokenEndpoint:
         if scope is None or not scope.split():
             return registered or []
         scopes = list(dict.fromkeys(scope.split()))
-        if ceiling is not None and not ceiling.issuperset(scopes):
+        if ceiling is None or not ceiling.issuperset(scopes):
             raise OAuthError(ErrorCode.INVALID_SCOPE)
         hook = self._settings.normalize_scope
         if hook is not None:
             scopes = list(dict.fromkeys(await call_scope_hook("normalize_scope", hook, scopes, client)))
-            if ceiling is not None and not ceiling.issuperset(scopes):
+            if not ceiling.issuperset(scopes):
                 raise OAuthError(ErrorCode.INVALID_SCOPE)
         return scopes
 

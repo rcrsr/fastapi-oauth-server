@@ -298,9 +298,9 @@ class OAuthServer:
                 resource when None.
             scopes: Scopes the token must hold; empty accepts any valid token. They need not appear
                 in the configured `scopes`, because `normalize_scope` may grant others to a user
-                client. When a ceiling applies (the client has a registered scope, or `scopes` is
-                configured, even as `{}`), a `client_credentials` client can never obtain a scope
-                outside it; with neither set the ceiling is unbounded.
+                client. A `client_credentials` client can never obtain a scope outside its ceiling
+                (its registered scope, else the configured `scopes`); with neither set it can
+                obtain none.
             auto_error: Raise 401 on a missing or rejected credential; return None when False.
 
         Returns:

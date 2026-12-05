@@ -1634,12 +1634,13 @@ async def test_client_credentials_store_failure_returns_fixed_server_error_and_l
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize("form", [{}, {"scope": ""}])
 async def test_client_credentials_without_client_scope_issues_empty_scope(
-    client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer
+    form: dict[str, str], client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer
 ) -> None:
     clients.add(_machine_client(scope=None), _SECRET)
 
-    response = await _machine_token(client)
+    response = await _machine_token(client, **form)
 
     assert response.status_code == 200
     body = response.json()
@@ -1656,7 +1657,7 @@ async def test_client_credentials_without_client_scope_issues_empty_scope(
     [
         ({"a": "A", "b": "B"}, "b", 200, "b"),
         ({"a": "A", "b": "B"}, "z", 400, None),
-        (None, "z", 200, "z"),
+        (None, "z", 400, None),
     ],
 )
 async def test_client_credentials_bounds_requested_scope_by_configured_scopes(
@@ -1726,6 +1727,31 @@ async def test_client_credentials_refuses_normalize_scope_result_outside_the_cei
 
     _assert_error(response, 400, "invalid_scope")
     assert "z" not in response.json()["error_description"].split()
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_sent_scope_without_ceiling_before_normalize_scope(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    calls: list[list[str]] = []
+
+    async def spy(requested: list[str], client: object) -> list[str]:
+        calls.append(requested)
+        return ["admin"]
+
+    clients.add(_machine_client(scope=None), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=spy)
+
+    response = await _machine_token(http, scope="admin")
+
+    _assert_error(response, 400, "invalid_scope")
+    assert "admin" not in response.json()["error_description"].split()
+    assert calls == []
     _assert_nothing_issued(grants)
 
 
