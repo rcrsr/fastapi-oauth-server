@@ -208,7 +208,10 @@ class TokenEndpoint:
             held = grant.scopes if grant is not None else []
             widened = _widened_scopes(list(settings.scopes or {}), held, scopes)
             grant = await grants.upsert_grant(None, client.client_id, resource, widened, {})
-        return await self._issue_tokens(grant, scopes, generate_id(), None, issue_refresh=False)
+        response = await self._issue_tokens(grant, scopes, generate_id(), None, issue_refresh=False)
+        if await grants.get_grant(grant.grant_id) is None:
+            raise OAuthError(ErrorCode.INVALID_GRANT)
+        return response
 
     async def _machine_scopes(self, scope: str | None, client: ClientRecord) -> list[str]:
         """Decide the scopes of a client_credentials request within the client's ceiling.
@@ -220,12 +223,12 @@ class TokenEndpoint:
         An omitted or blank `scope` yields the client's registered scopes, de-duplicated in
         first-seen order, without calling the hook.
         """
-        registered = list(dict.fromkeys(client.scope.split())) if client.scope is not None else None
+        registered = list(dict.fromkeys(_scope_tokens(client.scope))) if client.scope is not None else None
         configured = list(self._settings.scopes) if self._settings.scopes is not None else None
         ceiling = set(registered) if registered is not None else set(configured) if configured is not None else None
-        if scope is None or not scope.split():
+        if scope is None or not _scope_tokens(scope):
             return registered or []
-        scopes = list(dict.fromkeys(scope.split()))
+        scopes = list(dict.fromkeys(_scope_tokens(scope)))
         if ceiling is None or not ceiling.issuperset(scopes):
             raise OAuthError(ErrorCode.INVALID_SCOPE)
         hook = self._settings.normalize_scope
@@ -461,6 +464,11 @@ def _basic_credentials(authorization: str) -> tuple[str, str]:
     if not separator:
         raise OAuthError(ErrorCode.INVALID_CLIENT)
     return unquote_plus(client_id), unquote_plus(secret)
+
+
+def _scope_tokens(scope: str) -> list[str]:
+    """Split a scope value on single spaces, as RFC 6749 separates scope tokens, dropping empty tokens."""
+    return [token for token in scope.split(" ") if token]
 
 
 def _widened_scopes(configured: list[str], held: list[str], approved: list[str]) -> list[str]:

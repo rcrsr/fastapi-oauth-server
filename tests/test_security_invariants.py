@@ -882,6 +882,7 @@ def test_no_module_reads_grant_state_to_authenticate_a_bearer_token_outside_the_
     assert {function for filename, function in readers if filename == "tokens.py"} == {
         "decode_access_token",
         "_refresh_grant_id",
+        "_client_credentials",
         "_refresh_token",
         "_issue_tokens",
         "_revoke_replayed_code",
@@ -1188,7 +1189,13 @@ _UNCONFIGURED_RESOURCE = "https://other.example.com/mcp"
 _MACHINE_ID = "machine"
 _MACHINE_SECRET = "machine-client-secret-value"
 _DOCUMENT_URL = "https://docs.example.com/client.json"
-_SPOOFED_HEADERS = {"host": "evil.example", "x-forwarded-host": "evil.example"}
+_SPOOFED_HEADERS = {
+    "host": "evil.example",
+    "x-forwarded-host": "evil.example",
+    "x-forwarded-proto": "http",
+    "x-forwarded-port": "6666",
+}
+_REJECTED_BEARER = "rejected-bearer-value-5c1e9a"
 
 
 def _guard_client(
@@ -1396,6 +1403,24 @@ async def test_spoofed_host_headers_leave_challenge_and_metadata_documents_uncha
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_spoofed_host_headers_leave_client_credentials_token_issuer_and_audience_unchanged(
+    build_env: Callable[..., _Env],
+) -> None:
+    env = build_env()
+    env.clients.add(machine_client(_MACHINE_ID), _MACHINE_SECRET)
+    form = {"grant_type": "client_credentials", "client_id": _MACHINE_ID, "client_secret": _MACHINE_SECRET}
+
+    response = await env.http.post(_TOKEN, data=form, headers=_SPOOFED_HEADERS)
+
+    assert response.status_code == 200
+    claims = await env.server.verify_access_token(response.json()["access_token"], resource=_RESOURCE)
+    assert claims is not None
+    assert claims["iss"] == _ISSUER
+    assert claims["aud"] == _RESOURCE
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_debug_logs_never_carry_issued_tokens_secrets_codes_or_verifiers(
     env: _Env,
     make_client: Callable[[FastAPI], httpx2.AsyncClient],
@@ -1429,9 +1454,10 @@ async def test_debug_logs_never_carry_issued_tokens_secrets_codes_or_verifiers(
     guarded = _guard_client(env, make_client, scopes=["write"])
     failures = [
         await guarded.get("/guarded"),
-        await guarded.get("/guarded", headers={"authorization": "Bearer not-a-valid-token"}),
+        await guarded.get("/guarded", headers={"authorization": f"Bearer {_REJECTED_BEARER}"}),
         await guarded.get("/guarded", headers={"authorization": f"Bearer {read_token}"}),
     ]
+    found["rejected bearer"] = _REJECTED_BEARER
 
     text = "\n".join(_rendered(record) for record in caplog.records)
     assert machine.status_code == 200

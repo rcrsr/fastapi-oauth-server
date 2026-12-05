@@ -1537,3 +1537,20 @@ async def test_grant_types_in_use_follows_clients_created_and_deleted_through_th
     await client_store.delete_client("m")
 
     assert await client_store.grant_types_in_use() == frozenset()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_grant_types_in_use_follows_replacement_and_purge_of_clients(frozen_clock: list[datetime]) -> None:
+    store = InMemoryClientStore(unclaimed_lifetime=timedelta(hours=1))
+    store.add(machine_client("m"), "secret")
+    store.add(machine_client("m", disabled=True), "secret")
+    assert await store.grant_types_in_use() == frozenset()
+
+    store.add(machine_client("m", claimed=False), "secret")
+    assert await store.grant_types_in_use() == frozenset({GrantType.CLIENT_CREDENTIALS})
+
+    frozen_clock[0] += timedelta(hours=2)
+    await store.create_client(_client("a", claimed=True), None)
+
+    assert await store.grant_types_in_use() == frozenset({GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN})

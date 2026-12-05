@@ -23,7 +23,7 @@ from fastapi_oauth_server import (
 from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS
-from fastapi_oauth_server.models import AuthorizationCode, RefreshTokenRecord, serialize_record
+from fastapi_oauth_server.models import AuthorizationCode, GrantRecord, RefreshTokenRecord, serialize_record
 from fastapi_oauth_server.stores import code_key
 from tests.conftest import ServerKwargs, SpyGrantStore, machine_client
 
@@ -1465,24 +1465,95 @@ async def test_client_credentials_tokens_for_one_resource_share_a_grant_revoked_
     assert await server.verify_access_token(other, resource=_R2) is not None
 
 
+class _YieldingGrantStore(SpyGrantStore):
+    """Yields to the event loop after each lookup, so concurrent requests interleave between find and upsert."""
+
+    async def find_grant(self, user_id: str | None, client_id: str, resource: str) -> GrantRecord | None:
+        found = await super().find_grant(user_id, client_id, resource)
+        await asyncio.sleep(0)
+        return found
+
+
+class _RevokingGrantStore(SpyGrantStore):
+    """Deletes every grant right after it is written, as a revoke racing the token request would."""
+
+    async def upsert_grant(
+        self, user_id: str | None, client_id: str, resource: str, scopes: list[str], extra_claims: dict[str, object]
+    ) -> GrantRecord:
+        grant = await super().upsert_grant(user_id, client_id, resource, scopes, extra_claims)
+        await self.delete_grant(grant.grant_id)
+        return grant
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_client_credentials_concurrent_first_requests_share_one_grant(
-    client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer, grants: SpyGrantStore
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
 ) -> None:
     clients.add(_machine_client(), _SECRET)
+    grants = _YieldingGrantStore()
+    server, http = _machine_server(server_kwargs, make_client, clients, grants)
 
-    first, second = await asyncio.gather(_machine_token(client), _machine_token(client))
+    first, second = await asyncio.gather(_machine_token(http), _machine_token(http))
 
     assert first.status_code == second.status_code == 200
     claims = [await server.verify_access_token(r.json()["access_token"], resource=_RESOURCE) for r in (first, second)]
     for c in claims:
         assert c is not None
     assert claims[0]["grant_id"] == claims[1]["grant_id"]
-    stored = await grants.find_grant(None, "m1", _RESOURCE)
-    assert stored is not None
-    assert stored.grant_id == claims[0]["grant_id"]
+    assert len(grants.grants) == 2
     assert len({g.grant_id for g in grants.grants}) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_token_whose_grant_was_revoked_during_issue(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, _RevokingGrantStore())
+
+    response = await _machine_token(http)
+
+    _assert_error(response, 400, "invalid_grant")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_widens_grant_scopes_without_narrowing_them(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(scope="a b"), _SECRET)
+
+    await _machine_token(client, scope="a")
+    await _machine_token(client, scope="b")
+    widened = await grants.find_grant(None, "m1", _RESOURCE)
+    await _machine_token(client, scope="a")
+    after = await grants.find_grant(None, "m1", _RESOURCE)
+
+    assert widened is not None
+    assert widened.scopes == ["a", "b"]
+    assert after is not None
+    assert after.grant_id == widened.grant_id
+    assert after.scopes == ["a", "b"]
+    assert len({g.grant_id for g in grants.grants}) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_does_not_split_scope_on_tab(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(scope="a b"), _SECRET)
+
+    response = await _machine_token(client, scope="a\tb")
+
+    _assert_error(response, 400, "invalid_scope")
+    _assert_nothing_issued(grants)
 
 
 def _assert_nothing_issued(grants: SpyGrantStore) -> None:
@@ -1543,7 +1614,7 @@ async def test_client_credentials_refuses_repeated_resource_with_invalid_request
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_client_credentials_refuses_public_pre_registered_client(
+async def test_client_credentials_refuses_client_without_client_credentials_grant(
     client: httpx2.AsyncClient, grants: SpyGrantStore
 ) -> None:
     response = await client.post(_TOKEN, data={"grant_type": "client_credentials", "client_id": "c1"})

@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, TypeAdapter, 
 
 from fastapi_oauth_server import cimd, models
 from fastapi_oauth_server.config import ServerSettings
-from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, ErrorCode
+from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import generate_id, generate_token, is_valid_code_challenge
 from fastapi_oauth_server.errors import (
     OAuthError,
@@ -365,6 +365,8 @@ def build_authorize_handler(settings: ServerSettings) -> Callable[[Request], Awa
             params.setdefault(name, []).append(value)
         client = await _resolve_client(settings, params)
         requested_uri = _requested_redirect_uri(client, params)
+        if GrantType.AUTHORIZATION_CODE not in client.grant_types:
+            raise OAuthError(ErrorCode.UNAUTHORIZED_CLIENT)
         target = requested_uri if requested_uri is not None else client.redirect_uris[0]
         try:
             pending = await _validate_request(settings, params, client, requested_uri)

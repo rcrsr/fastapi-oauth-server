@@ -2,9 +2,11 @@
 
 import ast
 import importlib.util
+import re
 import sys
 from collections.abc import AsyncGenerator
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx2
 import pytest
@@ -72,7 +74,31 @@ async def test_refuse_guarded_route_without_token(http: httpx2.AsyncClient) -> N
     response = await http.post("/items")
 
     assert response.status_code == 401
-    assert response.headers["www-authenticate"].startswith("Bearer")
+    challenge = response.headers["www-authenticate"]
+    assert challenge.startswith("Bearer")
+    assert 'error="invalid_token"' not in challenge
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refuse_guarded_route_with_rejected_token(http: httpx2.AsyncClient) -> None:
+    response = await http.post("/items", headers={"Authorization": "Bearer not-a-token"})
+
+    assert response.status_code == 401
+    assert 'error="invalid_token"' in response.headers["www-authenticate"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_follow_challenge_metadata_url_to_resource_document(http: httpx2.AsyncClient) -> None:
+    denied = await http.post("/items")
+    match = re.search(r'resource_metadata="([^"]+)"', denied.headers["www-authenticate"])
+    assert match is not None
+
+    document = await http.get(urlsplit(match.group(1)).path)
+
+    assert document.status_code == 200
+    assert document.json()["authorization_servers"] == ["https://auth.example.com"]
 
 
 @pytest.mark.integration
@@ -83,6 +109,7 @@ async def test_refuse_guarded_route_for_token_lacking_scope(http: httpx2.AsyncCl
     response = await http.post("/items", headers={"Authorization": f"Bearer {token}"})
 
     assert response.status_code == 403
+    assert 'error="insufficient_scope"' in response.headers["www-authenticate"]
 
 
 @pytest.mark.unit

@@ -110,7 +110,7 @@ clients.add(worker, secret=os.environ["NIGHTLY_REPORT_SECRET"])
 - Unlike authorize, `normalize_scope` runs whenever `scope` is sent, even when every value is a known scope, and a value outside the ceiling fails with `invalid_scope` before the hook runs. Authorize runs the hook only when `scope` is omitted or holds an unknown value.
 - A machine client never obtains a scope outside its ceiling, because the hook's result is checked against the ceiling again, and a client with no ceiling obtains none. `require_token(scopes=[...])` names such a scope only for user clients.
 - Any confidential `client_credentials` client may get a token for any configured resource, as authorize clients may. There is no per-client resource list: use separate servers, or check `aud` or the client id in the route when it matters.
-- A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all.
+- A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all. A revoke that lands while a token request is being served makes that request fail with `invalid_grant` instead of returning a token that verification would reject.
 - The server lists `client_credentials` in `grant_types_supported` only when `ClientStore.grant_types_in_use()` includes it. `InMemoryClientStore` reports it automatically. An app store inherits an empty default, so it never advertises the grant; override `grant_types_in_use` to return the grant types of stored, enabled clients. The grant works either way. The server awaits `grant_types_in_use` on every metadata request, so keep it cheap or cache it in the app; if it raises, the metadata request fails with a 500 `server_error`.
 - Identity: a machine token has `sub` equal to its `client_id` and no user. An app that maps `sub` to a user must keep client ids disjoint from user ids, or check for this case.
 
@@ -120,7 +120,7 @@ Storing a machine client changes the client record: a record with `redirect_uris
 
 ## Protecting routes
 
-`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Machine clients](#machine-clients)).
+`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims`, or `None` for a missing or rejected token when `auto_error=False`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Machine clients](#machine-clients)).
 
 ```python
 from typing import Annotated
@@ -163,7 +163,7 @@ A token without a required scope still answers 403 with `auto_error=False`.
 
 Pass `protected_resource_metadata=True` to serve an RFC 9728 document for each configured resource at `/.well-known/oauth-protected-resource` plus the resource path; a resource with no path, or the path `/`, uses the bare suffix. The URLs derive from the configured resource identifiers, never from request headers. Each document lists the `resource`, the issuer as its authorization server, `bearer_methods_supported` of `["header"]`, and `scopes_supported` when `scopes` is non-empty. When on, every guard challenge also carries `resource_metadata="<url>"`.
 
-Construction refuses a resource with a query, two resources that map to one path, an `extra_metadata_paths` entry equal to a metadata path, and a resource path containing `{`, `}` or `%`. Whether or not this is on, it refuses non-ASCII characters in any configured URL (`issuer`, `resources`, `consent_url`).
+Construction refuses a resource with a query, two resources that map to one path, an `extra_metadata_paths` entry equal to a metadata path, and a resource path containing `{`, `}` or `%`. Whether or not this is on, it refuses non-ASCII characters in `issuer` and `resources`, because both reach `WWW-Authenticate` challenge values.
 
 Root-path note: a path-less resource takes the root URL that `fastapi-mcp-router` also serves. Do not mount both for one path.
 

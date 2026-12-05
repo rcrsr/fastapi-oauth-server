@@ -396,12 +396,12 @@ def _endpoint_routes(base: str, dynamic_registration: bool, algorithm: str) -> t
     return tuple(routes)
 
 
-def _url_problem(name: str, value: object, *, allow_query: bool = False) -> str | None:
+def _url_problem(name: str, value: object, *, allow_query: bool = False, ascii_only: bool = False) -> str | None:
     if not isinstance(value, str) or not value:
         return f"{name} must be a URL string"
     if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F or char == "\\" for char in value):
         return f"{name} must not contain whitespace, control characters, or backslashes"
-    if not value.isascii():
+    if ascii_only and not value.isascii():
         return f"{name} must contain only ASCII characters"
     try:
         parts = urlsplit(value)
@@ -427,7 +427,7 @@ def _scheme_host_problem(name: str, parts: SplitResult) -> str | None:
 
 
 def _issuer_problem(issuer: object) -> str | None:
-    problem = _url_problem("issuer", issuer)
+    problem = _url_problem("issuer", issuer, ascii_only=True)
     if problem is not None:
         return problem
     return "issuer must not end with a slash" if str(issuer).endswith("/") else None
@@ -437,7 +437,7 @@ def _resources_problem(resources: object) -> str | None:
     if isinstance(resources, str) or not isinstance(resources, Sequence) or not resources:
         return "resources must be a non-empty sequence of URLs"
     for resource in resources:
-        problem = _url_problem("resources", resource, allow_query=True)
+        problem = _url_problem("resources", resource, allow_query=True, ascii_only=True)
         if problem is not None:
             return f"{problem} (entry {resource!r})" if isinstance(resource, str) else problem
     if len(set(resources)) != len(resources):

@@ -176,6 +176,13 @@ def test_validate_config_rejects_non_ascii_issuer() -> None:
 
 
 @pytest.mark.unit
+def test_validate_config_accepts_non_ascii_consent_url() -> None:
+    settings = _build(consent_url="https://app.example.com/同意")
+
+    assert settings.consent_url == "https://app.example.com/同意"
+
+
+@pytest.mark.unit
 def test_validate_config_freezes_resource_metadata_urls() -> None:
     settings = _build(protected_resource_metadata=True)
 

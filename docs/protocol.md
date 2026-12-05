@@ -41,7 +41,7 @@ The document of a resource (RFC 9728) has these members: `resource` (the configu
 | `resource` | when several are configured | One of the configured resources |
 | `state` | no | Returned unchanged |
 
-A failure before the redirect URI is trusted, such as an unknown client or a redirect URI mismatch, renders a fixed HTML error page with status 400 and never redirects. A later failure redirects to the redirect URI with `error`, `state`, and `iss`. A valid request redirects the browser to `consent_url` with `request_id` added.
+A failure before the redirect URI is trusted, such as an unknown client or a redirect URI mismatch, renders a fixed HTML error page with status 400 and never redirects. A client that does not hold the `authorization_code` grant (`unauthorized_client`), checked once the redirect URI is validated, also renders a fixed HTML error page with status 400 and never redirects. A later failure redirects to the redirect URI with `error`, `state`, and `iss`. A valid request redirects the browser to `consent_url` with `request_id` added.
 
 Redirect URIs must be HTTPS, or HTTP on `localhost`, `127.0.0.1`, or `[::1]`, with no fragment, no userinfo, and none of the query keys `code`, `state`, `iss`, `error`, `error_description`.
 
@@ -122,11 +122,11 @@ Errors from JSON endpoints use the body `{"error": "<code>", "error_description"
 | `invalid_client_metadata` | 400 | Registration metadata is invalid or refused |
 | `login_required` | 401 | The user must sign in first |
 | `temporarily_unavailable` | 429 | A `rate_limit` hook refused the request |
-| `invalid_token` | 401 | A route guard rejected the access token as invalid, expired, or revoked |
-| `insufficient_scope` | 403 | A route guard found the token lacking a required scope |
+| `invalid_token` | 401, route guard only | A route guard rejected the access token as invalid, expired, or revoked |
+| `insufficient_scope` | 403, route guard only | A route guard found the token lacking a required scope |
 | `server_error` | 500 | An unexpected failure or a failing hook; the cause is logged server-side |
 
-The route guard (`require_token`) answers with a JSON body `{"detail": "<fixed text>"}` and one `WWW-Authenticate` challenge (RFC 6750): `Bearer realm="<resource>"` for a missing credential; with `error="invalid_token", error_description="<fixed text>"` added for a rejected token (401); with `error="insufficient_scope", error_description="<fixed text>", scope="<required scopes>"` added for a missing scope (403). When `protected_resource_metadata` is on, each challenge ends with `resource_metadata="<metadata URL>"`.
+The `invalid_token` and `insufficient_scope` rows do not use the JSON body above. The route guard (`require_token`) answers with a JSON body `{"detail": "<fixed text>"}` and one `WWW-Authenticate` challenge (RFC 6750): `Bearer realm="<resource>"` for a missing credential; with `error="invalid_token", error_description="<fixed text>"` added for a rejected token (401); with `error="insufficient_scope", error_description="<fixed text>", scope="<required scopes>"` added for a missing scope (403). When `protected_resource_metadata` is on, each challenge ends with `resource_metadata="<metadata URL>"`.
 
 ## Metadata fields
 

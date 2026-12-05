@@ -2338,7 +2338,7 @@ async def test_consent_details_repeat_call_by_bound_user_reads_twice_and_writes_
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_authorize_renders_page_for_client_credentials_only_client(
+async def test_authorize_refuses_client_credentials_only_client_without_redirect_uri(
     client: httpx2.AsyncClient, clients: InMemoryClientStore
 ) -> None:
     clients.add(
@@ -2353,6 +2353,24 @@ async def test_authorize_renders_page_for_client_credentials_only_client(
     response = await client.get(_AUTHORIZE, params=_query(client_id="machine", redirect_uri=None))
 
     _assert_error_page(response, "invalid_redirect_uri")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_refuses_client_without_authorization_code_grant_that_lists_redirect_uri(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(
+        _stored_client(
+            "machine",
+            grant_types=["client_credentials"],
+            token_endpoint_auth_method="client_secret_basic",
+        )
+    )
+
+    response = await client.get(_AUTHORIZE, params=_query(client_id="machine"))
+
+    _assert_error_page(response, "unauthorized_client")
 
 
 @pytest.mark.integration
