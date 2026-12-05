@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response
 
 from fastapi_oauth_server import cimd, models
 from fastapi_oauth_server.config import ServerSettings
-from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
+from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType, SubjectType
 from fastapi_oauth_server.crypto import (
     decode_jwt,
     encode_jwt,
@@ -28,7 +28,7 @@ from fastapi_oauth_server.crypto import (
     hash_token,
     verify_pkce_s256,
 )
-from fastapi_oauth_server.errors import OAuthError, read_bounded_body
+from fastapi_oauth_server.errors import OAuthError, call_scope_hook, read_bounded_body
 from fastapi_oauth_server.models import (
     EPHEMERAL_LIFETIME,
     AccessTokenClaims,
@@ -56,7 +56,7 @@ class TokenEndpoint:
     """The token endpoint of one server, with its grant registry."""
 
     def __init__(self, settings: ServerSettings) -> None:
-        """Create the endpoint with the first-release grants registered.
+        """Create the endpoint with the authorization_code, refresh_token, and client_credentials grants registered.
 
         Args:
             settings: The validated server settings.
@@ -65,6 +65,7 @@ class TokenEndpoint:
         self._handlers: dict[str, GrantHandler] = {}
         self._register(GrantType.AUTHORIZATION_CODE.value, self._authorization_code)
         self._register(GrantType.REFRESH_TOKEN.value, self._refresh_token)
+        self._register(GrantType.CLIENT_CREDENTIALS.value, self._client_credentials)
 
     def _register(self, grant_type: str, handler: GrantHandler) -> None:
         """Add a handler for a grant type, leaving every other handler untouched."""
@@ -192,6 +193,51 @@ class TokenEndpoint:
             raise OAuthError(ErrorCode.INVALID_CLIENT)
         return client
 
+    async def _client_credentials(self, form: Mapping[str, str], client: ClientRecord) -> dict[str, object]:
+        """Issue an access token to a confidential client acting as itself, with no refresh token."""
+        settings = self._settings
+        if client.token_endpoint_auth_method == AuthMethod.NONE:
+            raise OAuthError(ErrorCode.UNAUTHORIZED_CLIENT)
+        resource = settings.select_resource(form.get("resource"))
+        if resource is None:
+            raise OAuthError(ErrorCode.INVALID_TARGET)
+        scopes = await self._machine_scopes(form.get("scope"), client)
+        grants = settings.grant_store
+        grant = await grants.find_grant(None, client.client_id, resource)
+        if grant is None or not set(scopes) <= set(grant.scopes):
+            held = grant.scopes if grant is not None else []
+            widened = _widened_scopes(list(settings.scopes or {}), held, scopes)
+            grant = await grants.upsert_grant(None, client.client_id, resource, widened, {})
+        response = await self._issue_tokens(grant, scopes, generate_id(), None, issue_refresh=False)
+        if await grants.get_grant(grant.grant_id) is None:
+            raise OAuthError(ErrorCode.INVALID_GRANT)
+        return response
+
+    async def _machine_scopes(self, scope: str | None, client: ClientRecord) -> list[str]:
+        """Decide the scopes of a client_credentials request within the client's ceiling.
+
+        The ceiling is the client's registered scopes, else the configured scopes, else no ceiling:
+        a sent scope is refused with invalid_scope before the hook runs.
+        An empty `scopes={}` mapping counts as configured and gives an empty ceiling, so a client
+        without registered scopes has every requested scope refused, as the authorize endpoint does.
+        An omitted or blank `scope` yields the client's registered scopes, de-duplicated in
+        first-seen order, without calling the hook.
+        """
+        registered = list(dict.fromkeys(models.split_scope(client.scope))) if client.scope is not None else None
+        configured = list(self._settings.scopes) if self._settings.scopes is not None else None
+        ceiling = set(registered) if registered is not None else set(configured) if configured is not None else None
+        if scope is None or not models.split_scope(scope):
+            return registered or []
+        scopes = list(dict.fromkeys(models.split_scope(scope)))
+        if ceiling is None or not ceiling.issuperset(scopes):
+            raise OAuthError(ErrorCode.INVALID_SCOPE)
+        hook = self._settings.normalize_scope
+        if hook is not None:
+            scopes = list(dict.fromkeys(await call_scope_hook("normalize_scope", hook, scopes, client)))
+            if not ceiling.issuperset(scopes):
+                raise OAuthError(ErrorCode.INVALID_SCOPE)
+        return scopes
+
     async def _authorization_code(self, form: Mapping[str, str], client: ClientRecord) -> dict[str, object]:
         """Exchange an authorization code for an access token and a new refresh family."""
         settings = self._settings
@@ -260,7 +306,7 @@ class TokenEndpoint:
         if not verify_pkce_s256(form.get("code_verifier", ""), record.code_challenge):
             raise OAuthError(ErrorCode.INVALID_GRANT)
         scope = form.get("scope")
-        if scope is not None and set(scope.split()) != set(record.scopes):
+        if scope is not None and set(models.split_scope(scope)) != set(record.scopes):
             raise OAuthError(ErrorCode.INVALID_GRANT)
 
     async def _refresh_token(self, form: Mapping[str, str], client: ClientRecord) -> dict[str, object]:
@@ -306,7 +352,7 @@ class TokenEndpoint:
         scope = form.get("scope")
         if scope is None:
             return list(grant.scopes)
-        requested = scope.split()
+        requested = models.split_scope(scope)
         wanted = set(requested)
         if not wanted <= set(grant.scopes):
             raise OAuthError(ErrorCode.INVALID_SCOPE)
@@ -354,6 +400,7 @@ class TokenEndpoint:
             "iat": issued_at,
             "exp": issued_at + lifetime,
             "grant_id": grant.grant_id,
+            "sub_type": SubjectType.USER if grant.user_id is not None else SubjectType.CLIENT,
         }
         access_token = encode_jwt(claims, settings.loaded_key)
         if len(access_token) > MAX_ACCESS_TOKEN_BYTES:
@@ -426,7 +473,7 @@ def _widened_scopes(configured: list[str], held: list[str], approved: list[str])
     return [scope for scope in configured if scope in wanted] + [scope for scope in wanted if scope not in configured]
 
 
-_STRING_CLAIMS = ("iss", "sub", "aud", "client_id", "scope", "jti", "grant_id")
+_STRING_CLAIMS = ("iss", "sub", "aud", "client_id", "scope", "jti", "grant_id", "sub_type")
 _INTEGER_CLAIMS = ("iat", "exp")
 
 
@@ -469,14 +516,21 @@ async def decode_access_token(settings: ServerSettings, token: str, resource: st
     return claims
 
 
+def _has_claim_shape(decoded: Mapping[str, object]) -> bool:
+    """Whether the string claims are strings, `sub_type` names a known subject type, and the times are integers."""
+    return (
+        all(isinstance(decoded.get(name), str) for name in _STRING_CLAIMS)
+        and decoded["sub_type"] in {member.value for member in SubjectType}
+        and all(type(decoded.get(name)) is int for name in _INTEGER_CLAIMS)
+    )
+
+
 def _checked_claims(settings: ServerSettings, token: str, resource: str | None) -> AccessTokenClaims | None:
     """Return the signed claims when their shape, issuer, audience, and expiry are acceptable."""
     decoded = decode_jwt(token, settings.loaded_key)
     if decoded is None:
         return None
-    if not all(isinstance(decoded.get(name), str) for name in _STRING_CLAIMS):
-        return None
-    if not all(type(decoded.get(name)) is int for name in _INTEGER_CLAIMS):
+    if not _has_claim_shape(decoded):
         return None
     audience_ok = decoded["aud"] == resource if resource is not None else decoded["aud"] in settings.resources
     if decoded["iss"] != settings.issuer or not audience_ok:

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Unpack, cast
+from typing import Annotated, Unpack, cast
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
@@ -22,10 +22,11 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 
 import fastapi_oauth_server
 from fastapi_oauth_server import (
+    AccessTokenClaims,
     AuthMethod,
     ClientMetadataConfig,
     ClientRecord,
@@ -37,6 +38,8 @@ from fastapi_oauth_server import (
     LifetimeConfig,
     MetadataResponse,
     OAuthServer,
+    SubjectType,
+    cimd,
     config,
     crypto,
     stores,
@@ -50,12 +53,17 @@ from fastapi_oauth_server.errors import (
     error_response,
 )
 from fastapi_oauth_server.stores import code_key
-from tests.conftest import ServerKwargs, SpyGrantStore, header_user
+from tests.conftest import ServerKwargs, SpyGrantStore, header_user, machine_client
 
 
 @pytest.mark.unit
 def test_grant_type_values_match_wire_strings() -> None:
-    assert [m.value for m in GrantType] == ["authorization_code", "refresh_token"]
+    assert [m.value for m in GrantType] == [
+        "authorization_code",
+        "refresh_token",
+        "client_credentials",
+    ]
+    assert GrantType.CLIENT_CREDENTIALS == "client_credentials"
 
 
 @pytest.mark.unit
@@ -80,6 +88,8 @@ def test_error_code_values_match_wire_strings() -> None:
         "invalid_redirect_uri",
         "invalid_client_metadata",
         "login_required",
+        "invalid_token",
+        "insufficient_scope",
     ]
 
 
@@ -97,7 +107,7 @@ def test_endpoint_values_match_wire_strings() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("enum_class", [GrantType, AuthMethod, ErrorCode, Endpoint])
+@pytest.mark.parametrize("enum_class", [GrantType, AuthMethod, ErrorCode, Endpoint, SubjectType])
 def test_constant_enums_are_str_enums_whose_members_equal_their_wire_strings(enum_class: type[StrEnum]) -> None:
     assert issubclass(enum_class, StrEnum)
     assert all(member == member.value and isinstance(member, str) for member in enum_class)
@@ -873,6 +883,7 @@ def test_no_module_reads_grant_state_to_authenticate_a_bearer_token_outside_the_
     assert {function for filename, function in readers if filename == "tokens.py"} == {
         "decode_access_token",
         "_refresh_grant_id",
+        "_client_credentials",
         "_refresh_token",
         "_issue_tokens",
         "_revoke_replayed_code",
@@ -941,17 +952,20 @@ def _configuration_names() -> list[str]:
 
 @pytest.mark.unit
 def test_no_constructor_argument_or_config_field_names_a_mandated_check() -> None:
-    names = _configuration_names()
+    names = [n for n in _configuration_names() if n != "protected_resource_metadata"]
 
     assert len(names) > 20
     assert [n for n in names if any(part in n.lower() for part in _FORBIDDEN_NAME_PARTS)] == []
 
 
 @pytest.mark.unit
-def test_only_dynamic_registration_is_a_boolean_constructor_switch() -> None:
+def test_only_opt_in_features_are_boolean_constructor_switches() -> None:
     parameters = inspect.signature(OAuthServer.__init__).parameters
 
-    assert [name for name, p in parameters.items() if p.annotation is bool] == ["dynamic_registration"]
+    assert [name for name, p in parameters.items() if p.annotation is bool] == [
+        "dynamic_registration",
+        "protected_resource_metadata",
+    ]
     assert {f.name for f in dataclasses.fields(LifetimeConfig)} == {
         "access_token",
         "refresh_token",
@@ -1033,16 +1047,43 @@ async def test_code_and_pending_request_lifetime_is_fixed_whatever_the_lifetimes
 # --- Constants match the wire ---
 
 
+def _challenge_error_code(response: httpx2.Response) -> str | None:
+    """Return the error code a response carries in its Bearer challenge, if any."""
+    match = re.search(r'error="([a-z_]+)"', response.headers.get("www-authenticate", ""))
+    return match.group(1) if match else None
+
+
 def _observed_wire_values(responses: list[httpx2.Response]) -> set[str]:
-    return {code for code in (_error_code(response) for response in responses) if code is not None}
+    codes = (_error_code(response) or _challenge_error_code(response) for response in responses)
+    return {code for code in codes if code is not None}
+
+
+async def _provoke_guard_errors(
+    env: _Env,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> list[httpx2.Response]:
+    """Reach a guarded route with a rejected token and with a token that lacks a scope."""
+    code, verifier = await issue_code(env.http, scope="read")
+    issued = (await exchange_code(env.http, code, verifier)).json()["access_token"]
+    guarded_client = _guard_client(env, make_client, scopes=["write"])
+    return [
+        await guarded_client.get("/guarded", headers={"authorization": "Bearer not-a-valid-token"}),
+        await guarded_client.get("/guarded", headers={"authorization": f"Bearer {issued}"}),
+    ]
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_every_error_code_member_is_observed_on_the_wire(
-    env: _Env, issue_code: Callable[..., Awaitable[tuple[str, str]]]
+    env: _Env,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> None:
     responses = await _provoke_every_error(env, issue_code)
+    responses += await _provoke_guard_errors(env, make_client, issue_code, exchange_code)
 
     assert _observed_wire_values(responses) == {member.value for member in ErrorCode}
 
@@ -1050,6 +1091,14 @@ async def test_every_error_code_member_is_observed_on_the_wire(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_grant_type_and_auth_method_members_are_observed_in_metadata_and_registration(env: _Env) -> None:
+    env.clients.add(
+        ClientRecord(
+            client_id="machine",
+            token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_POST,
+            grant_types=[GrantType.CLIENT_CREDENTIALS],
+        ),
+        _CLIENT_SECRET,
+    )
     document = (await env.http.get(_METADATA)).json()
     registered = [
         (
@@ -1059,7 +1108,9 @@ async def test_grant_type_and_auth_method_members_are_observed_in_metadata_and_r
     ]
 
     assert set(document["grant_types_supported"]) == {member.value for member in GrantType}
-    assert {g for body in registered for g in body["grant_types"]} == {member.value for member in GrantType}
+    assert {g for body in registered for g in body["grant_types"]} == {
+        member.value for member in GrantType if member is not GrantType.CLIENT_CREDENTIALS
+    }
     assert set(document["token_endpoint_auth_methods_supported"]) == {member.value for member in AuthMethod}
     assert {body["token_endpoint_auth_method"] for body in registered} == {member.value for member in AuthMethod}
 
@@ -1083,7 +1134,7 @@ async def test_every_endpoint_member_is_observed_in_rate_limit_hook_arguments(
 
 @pytest.mark.unit
 def test_constant_classes_are_all_exported() -> None:
-    for name in ("GrantType", "ErrorCode", "AuthMethod", "Endpoint"):
+    for name in ("GrantType", "ErrorCode", "AuthMethod", "Endpoint", "SubjectType"):
         assert name in fastapi_oauth_server.__all__
         assert getattr(fastapi_oauth_server, name) is getattr(sys.modules["fastapi_oauth_server.constants"], name)
 
@@ -1130,3 +1181,344 @@ def test_repr_and_str_of_settings_and_loaded_key_carry_no_key_material(server_kw
         assert all(fragment not in text for text in rendered)
         assert fragment not in str(flattened)
     assert all(server.settings.algorithm in text for text in rendered[:2])
+
+
+# --- Cross-endpoint resource selection, grant-type membership, spoofed headers, log scan, pinned parameters ---
+
+_SECOND_RESOURCE = "https://api2.example.com/mcp"
+_UNCONFIGURED_RESOURCE = "https://other.example.com/mcp"
+_MACHINE_ID = "machine"
+_MACHINE_SECRET = "machine-client-secret-value"
+_DOCUMENT_URL = "https://docs.example.com/client.json"
+_SPOOFED_HEADERS = {
+    "host": "evil.example",
+    "x-forwarded-host": "evil.example",
+    "x-forwarded-proto": "http",
+    "x-forwarded-port": "6666",
+}
+_REJECTED_BEARER = "rejected-bearer-value-5c1e9a"
+
+
+def _guard_client(
+    env: _Env, make_client: Callable[[FastAPI], httpx2.AsyncClient], *, scopes: list[str]
+) -> httpx2.AsyncClient:
+    """Return a client for an app that serves the server routes and a guarded route requiring `scopes`."""
+    app = FastAPI()
+    app.include_router(env.server.router)
+    guard = env.server.require_token(resource=_RESOURCE, scopes=scopes)
+
+    @app.get("/guarded")
+    async def guarded(claims: Annotated[AccessTokenClaims, Depends(guard)]) -> dict[str, str]:
+        return {"scope": claims["scope"]}
+
+    return make_client(app)
+
+
+async def _authorize_selection(env: _Env, requested: str | None) -> str | None:
+    params = {
+        "response_type": "code",
+        "client_id": "c1",
+        "redirect_uri": _REDIRECT,
+        "code_challenge": "a" * 43,
+        "code_challenge_method": "S256",
+    }
+    if requested is not None:
+        params["resource"] = requested
+    started = await env.http.get("/oauth/authorize", params=params)
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    if "request_id" not in query:
+        assert query["error"] == [ErrorCode.INVALID_TARGET.value]
+        return None
+    details = await env.http.get(f"/oauth/authorize/requests/{query['request_id'][0]}")
+    return str(details.json()["resource"])
+
+
+async def _token_selection(env: _Env, requested: str | None) -> str | None:
+    form = {"grant_type": "client_credentials"}
+    if requested is not None:
+        form["resource"] = requested
+    response = await env.http.post(_TOKEN, data=form, headers=_basic(_MACHINE_ID, _MACHINE_SECRET))
+    if response.status_code != 200:
+        assert response.json()["error"] == ErrorCode.INVALID_TARGET.value
+        return None
+    claims = crypto.decode_jwt(response.json()["access_token"], env.server.settings.loaded_key)
+    assert claims is not None
+    return str(claims["aud"])
+
+
+async def _guard_selection(
+    env: _Env, make_client: Callable[[FastAPI], httpx2.AsyncClient], requested: str | None
+) -> str | None:
+    try:
+        guard = env.server.require_token(resource=requested)
+    except ValueError as e:
+        assert "resource" in str(e)
+        return None
+    app = FastAPI()
+
+    @app.get("/guarded")
+    async def guarded(claims: Annotated[AccessTokenClaims, Depends(guard)]) -> dict[str, str]:
+        return {}
+
+    response = await make_client(app).get("/guarded")
+    realm = re.search(r'realm="([^"]*)"', response.headers["www-authenticate"])
+    assert realm is not None
+    return realm.group(1)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resources", "requested", "expected"),
+    [
+        ([_RESOURCE], None, _RESOURCE),
+        ([_RESOURCE], _RESOURCE, _RESOURCE),
+        ([_RESOURCE], _UNCONFIGURED_RESOURCE, None),
+        ([_RESOURCE, _SECOND_RESOURCE], None, None),
+        ([_RESOURCE, _SECOND_RESOURCE], _SECOND_RESOURCE, _SECOND_RESOURCE),
+        ([_RESOURCE, _SECOND_RESOURCE], _UNCONFIGURED_RESOURCE, None),
+        ([_RESOURCE, _SECOND_RESOURCE], _RESOURCE + "/", None),
+        ([_RESOURCE], "", None),
+        ([_RESOURCE, _SECOND_RESOURCE], "", None),
+    ],
+)
+async def test_authorize_client_credentials_and_guard_select_the_same_resource_or_refuse_alike(
+    build_env: Callable[..., _Env],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    resources: list[str],
+    requested: str | None,
+    expected: str | None,
+) -> None:
+    env = build_env(resources=resources)
+    env.clients.add(machine_client(_MACHINE_ID), _MACHINE_SECRET)
+
+    outcomes = (
+        await _authorize_selection(env, requested),
+        await _token_selection(env, requested),
+        await _guard_selection(env, make_client, requested),
+    )
+
+    assert outcomes == (expected, expected, expected)
+    assert env.server.settings.select_resource(requested) == expected
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_dynamic_registration_never_yields_a_client_credentials_record(env: _Env) -> None:
+    refused = [
+        await env.http.post(
+            _REGISTER,
+            json={
+                "redirect_uris": [_REDIRECT],
+                "token_endpoint_auth_method": method,
+                "grant_types": ["authorization_code", "client_credentials"],
+            },
+        )
+        for method in ("none", "client_secret_post", "client_secret_basic")
+    ]
+    accepted = await env.http.post(_REGISTER, json={"redirect_uris": [_REDIRECT]})
+
+    assert [r.status_code for r in refused] == [400, 400, 400]
+    assert accepted.status_code == 201
+    assert env.clients.created
+    assert [c for c in env.clients.created if GrantType.CLIENT_CREDENTIALS in c.grant_types] == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_document_client_never_holds_client_credentials_even_when_it_declares_it(
+    build_env: Callable[..., _Env], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def vetted(hostname: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    async def fetch(url: str, address: str) -> MetadataResponse:
+        document = {
+            "client_id": _DOCUMENT_URL,
+            "client_name": "Document App",
+            "redirect_uris": ["https://docs.example.com/cb"],
+            "grant_types": ["authorization_code", "client_credentials"],
+        }
+        return MetadataResponse(200, json.dumps(document).encode())
+
+    monkeypatch.setattr(cimd, "_vetted_address", vetted)
+    env = build_env(client_metadata=ClientMetadataConfig(fetch=fetch))
+
+    record = await cimd.resolve_client(env.server.settings, _DOCUMENT_URL)
+
+    assert GrantType.CLIENT_CREDENTIALS not in record.grant_types
+    assert record.token_endpoint_auth_method == AuthMethod.NONE
+
+
+@pytest.mark.unit
+def test_client_record_holding_client_credentials_refuses_auth_method_none() -> None:
+    with pytest.raises(ValueError, match="confidential"):
+        ClientRecord(
+            client_id="machine", token_endpoint_auth_method=AuthMethod.NONE, grant_types=[GrantType.CLIENT_CREDENTIALS]
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_grant_types_supported_lists_every_member_in_order_only_while_client_credentials_is_in_use(
+    env: _Env,
+) -> None:
+    every_member = [member.value for member in GrantType]
+    without_machine = [member.value for member in GrantType if member is not GrantType.CLIENT_CREDENTIALS]
+
+    before = (await env.http.get(_METADATA)).json()["grant_types_supported"]
+    env.clients.add(machine_client(_MACHINE_ID), _MACHINE_SECRET)
+    in_use = (await env.http.get(_METADATA)).json()["grant_types_supported"]
+    in_use_state = GrantType.CLIENT_CREDENTIALS in await env.clients.grant_types_in_use()
+    env.clients.add(machine_client(_MACHINE_ID, disabled=True), _MACHINE_SECRET)
+    disabled = (await env.http.get(_METADATA)).json()["grant_types_supported"]
+    disabled_state = GrantType.CLIENT_CREDENTIALS in await env.clients.grant_types_in_use()
+
+    assert (before, in_use, disabled) == (without_machine, every_member, without_machine)
+    assert (in_use_state, disabled_state) == (True, False)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_spoofed_host_headers_leave_challenge_and_metadata_documents_unchanged(
+    build_env: Callable[..., _Env], make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    env = build_env(protected_resource_metadata=True)
+    env.clients.add(machine_client(_MACHINE_ID), _MACHINE_SECRET)
+    guarded = _guard_client(env, make_client, scopes=["read"])
+    resource_path = urlsplit(env.server.settings.resource_metadata_urls[_RESOURCE]).path
+    requests = [(guarded, "/guarded"), (env.http, resource_path), (env.http, _METADATA)]
+
+    plain = [await client.get(path) for client, path in requests]
+    spoofed = [await client.get(path, headers=_SPOOFED_HEADERS) for client, path in requests]
+
+    assert [r.status_code for r in plain] == [401, 200, 200]
+    assert "client_credentials" in plain[2].json()["grant_types_supported"]
+    assert "resource_metadata=" in plain[0].headers["www-authenticate"]
+    for without, with_headers in zip(plain, spoofed, strict=True):
+        assert with_headers.status_code == without.status_code
+        assert with_headers.content == without.content
+        assert with_headers.headers == without.headers
+        assert "evil.example" not in with_headers.text + str(with_headers.headers)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_spoofed_host_headers_leave_client_credentials_token_issuer_and_audience_unchanged(
+    build_env: Callable[..., _Env],
+) -> None:
+    env = build_env()
+    env.clients.add(machine_client(_MACHINE_ID), _MACHINE_SECRET)
+    form = {"grant_type": "client_credentials", "client_id": _MACHINE_ID, "client_secret": _MACHINE_SECRET}
+
+    response = await env.http.post(_TOKEN, data=form, headers=_SPOOFED_HEADERS)
+
+    assert response.status_code == 200
+    claims = await env.server.verify_access_token(response.json()["access_token"], resource=_RESOURCE)
+    assert claims is not None
+    assert claims["iss"] == _ISSUER
+    assert claims["aud"] == _RESOURCE
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_debug_logs_never_carry_issued_tokens_secrets_codes_or_verifiers(
+    env: _Env,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    caplog: pytest.LogCaptureFixture,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    env.clients.add(machine_client(_MACHINE_ID), _MACHINE_SECRET)
+    found: dict[str, str] = {"machine client secret": _MACHINE_SECRET, "confidential client secret": _CLIENT_SECRET}
+
+    code, verifier = await issue_code(env.http, "c1")
+    found["code"], found["verifier"] = code, verifier
+    tokens = (await exchange_code(env.http, code, verifier)).json()
+    _note_tokens(found, "authorization", tokens)
+    code, verifier = await issue_code(env.http, "conf")
+    found["confidential code"], found["confidential verifier"] = code, verifier
+    confidential = await exchange_code(env.http, code, verifier, "conf", client_secret=_CLIENT_SECRET)
+    _note_tokens(found, "confidential", confidential.json())
+    refresh = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": "c1"}
+    _note_tokens(found, "refreshed", (await env.http.post(_TOKEN, data=refresh)).json())
+    machine = await env.http.post(
+        _TOKEN,
+        data={"grant_type": "client_credentials", "client_id": _MACHINE_ID, "client_secret": _MACHINE_SECRET},
+    )
+    found["machine access token"] = machine.json()["access_token"]
+    code, verifier = await issue_code(env.http, "c1", scope="read")
+    found["read code"], found["read verifier"] = code, verifier
+    read_token = (await exchange_code(env.http, code, verifier)).json()["access_token"]
+    found["read access token"] = read_token
+    guarded = _guard_client(env, make_client, scopes=["write"])
+    failures = [
+        await guarded.get("/guarded"),
+        await guarded.get("/guarded", headers={"authorization": f"Bearer {_REJECTED_BEARER}"}),
+        await guarded.get("/guarded", headers={"authorization": f"Bearer {read_token}"}),
+    ]
+    found["rejected bearer"] = _REJECTED_BEARER
+
+    text = "\n".join(_rendered(record) for record in caplog.records)
+    assert machine.status_code == 200
+    assert confidential.status_code == 200
+    assert [r.status_code for r in failures] == [401, 401, 403]
+    assert caplog.records
+    assert [name for name, value in found.items() if value in text] == []
+
+
+@pytest.mark.unit
+def test_constructor_parameters_and_settings_fields_match_the_reviewed_lists() -> None:
+    parameters = [name for name in inspect.signature(OAuthServer.__init__).parameters if name != "self"]
+    fields = [field.name for field in dataclasses.fields(config.ServerSettings)]
+
+    assert parameters == [
+        "issuer",
+        "resources",
+        "signing_key",
+        "consent_url",
+        "current_user",
+        "scopes",
+        "client_store",
+        "grant_store",
+        "ephemeral_store",
+        "dynamic_registration",
+        "client_metadata",
+        "lifetimes",
+        "normalize_scope",
+        "approve_registration",
+        "on_grant",
+        "rate_limit",
+        "extra_metadata_paths",
+        "protected_resource_metadata",
+    ]
+    assert fields == [
+        "issuer",
+        "issuer_path",
+        "authorize_url",
+        "consent_details_base_url",
+        "decision_url",
+        "token_url",
+        "register_url",
+        "revoke_url",
+        "jwks_url",
+        "loaded_key",
+        "client_store",
+        "grant_store",
+        "ephemeral_store",
+        "used_in_memory_default",
+        "lifetimes",
+        "client_metadata",
+        "scopes",
+        "resources",
+        "consent_url",
+        "current_user",
+        "normalize_scope",
+        "approve_registration",
+        "on_grant",
+        "rate_limit",
+        "dynamic_registration",
+        "metadata_paths",
+        "resource_metadata_urls",
+    ]

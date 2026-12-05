@@ -1729,7 +1729,7 @@ async def test_decision_without_hook_values_adds_only_standard_claims(
     assert set(body) == {"access_token", "token_type", "expires_in", "scope", "refresh_token"}
     claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
     assert claims is not None
-    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "iat", "exp", "grant_id", "jti"}
+    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "iat", "exp", "grant_id", "jti", "sub_type"}
 
 
 @pytest.mark.integration
@@ -2334,3 +2334,58 @@ async def test_consent_details_repeat_call_by_bound_user_reads_twice_and_writes_
 
     assert [op for op, _ in first] == ["get", "get", "set_if_absent"]
     assert [op for op, _ in store.calls] == ["get", "get"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_refuses_client_credentials_only_client_without_redirect_uri(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(
+        _stored_client(
+            "machine",
+            redirect_uris=[],
+            grant_types=["client_credentials"],
+            token_endpoint_auth_method="client_secret_basic",
+        )
+    )
+
+    response = await client.get(_AUTHORIZE, params=_query(client_id="machine", redirect_uri=None))
+
+    _assert_error_page(response, "invalid_redirect_uri")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_refuses_client_without_authorization_code_grant_that_lists_redirect_uri(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(
+        _stored_client(
+            "machine",
+            grant_types=["client_credentials"],
+            token_endpoint_auth_method="client_secret_basic",
+        )
+    )
+
+    response = await client.get(_AUTHORIZE, params=_query(client_id="machine"))
+
+    _assert_error_page(response, "unauthorized_client")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_consent_details_refuse_pending_request_when_client_lists_no_redirect_uri(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    request_id = _request_id(await client.get(_AUTHORIZE, params=_query(redirect_uri=None)))
+    clients.add(_stored_client(redirect_uris=[], grant_types=["refresh_token"]))
+
+    response = await client.get(f"{_DETAILS}{request_id}")
+
+    assert response.status_code == 400
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {
+        "error": "invalid_redirect_uri",
+        "error_description": ERROR_DESCRIPTIONS[ErrorCode.INVALID_REDIRECT_URI],
+    }

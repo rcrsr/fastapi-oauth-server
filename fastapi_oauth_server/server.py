@@ -16,6 +16,7 @@ from fastapi_oauth_server.authorize import (
     build_consent_decision_handler,
     build_consent_details_handler,
 )
+from fastapi_oauth_server.bearer import BearerGuard
 from fastapi_oauth_server.config import (
     ApproveRegistrationHook,
     ClientMetadataConfig,
@@ -25,11 +26,12 @@ from fastapi_oauth_server.config import (
     RateLimitHook,
     ServerSettings,
     validate_config,
+    validate_scope_list,
 )
-from fastapi_oauth_server.constants import Endpoint, ErrorCode
+from fastapi_oauth_server.constants import Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import build_jwks
 from fastapi_oauth_server.errors import OAuthError, call_bool_hook, error_page, error_response
-from fastapi_oauth_server.metadata import build_metadata
+from fastapi_oauth_server.metadata import build_metadata, build_resource_metadata
 from fastapi_oauth_server.models import AccessTokenClaims
 from fastapi_oauth_server.registration import build_register_handler
 from fastapi_oauth_server.stores import ClientStore, EphemeralStore, GrantStore, warn_in_memory_stores
@@ -95,6 +97,7 @@ class OAuthServer:
         on_grant: OnGrantHook | None = None,
         rate_limit: RateLimitHook | None = None,
         extra_metadata_paths: Sequence[str] = (),
+        protected_resource_metadata: bool = False,
     ) -> None:
         """Validate the configuration and build the router.
 
@@ -104,7 +107,9 @@ class OAuthServer:
             signing_key: HS256 secret, or an RSA private key or PEM (needs the `rs256` extra).
             consent_url: Consent page URL.
             current_user: FastAPI dependency returning the user id or None; `def` or `async def`.
-            scopes: Scope names mapped to descriptions.
+            scopes: Scope names mapped to descriptions. An empty mapping counts as configured: a
+                `client_credentials` client without a registered scope then has an empty ceiling and
+                every scope it sends is refused, and `scopes_supported` is omitted from metadata.
             client_store: Client store; in-memory when None.
             grant_store: Grant store; in-memory when None.
             ephemeral_store: Ephemeral store; in-memory when None.
@@ -116,6 +121,7 @@ class OAuthServer:
             on_grant: Optional async grant hook.
             rate_limit: Optional async hook called first on every endpoint.
             extra_metadata_paths: Additional paths that serve the metadata document.
+            protected_resource_metadata: Serve RFC 9728 metadata per resource and name it in guard challenges.
 
         Raises:
             ValueError: If an argument is invalid; the message names the argument.
@@ -138,12 +144,14 @@ class OAuthServer:
             on_grant=on_grant,
             rate_limit=rate_limit,
             extra_metadata_paths=extra_metadata_paths,
+            protected_resource_metadata=protected_resource_metadata,
         )
         if self.settings.used_in_memory_default:
             warn_in_memory_stores()
         self._router = APIRouter()
         self._token_endpoint = TokenEndpoint(self.settings)
         self._add_metadata_routes()
+        self._add_resource_metadata_routes()
         self._add_registration_routes()
         self._add_authorize_routes()
         self._add_consent_routes()
@@ -192,13 +200,26 @@ class OAuthServer:
             raise OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 429)
 
     def _add_metadata_routes(self) -> None:
-        document = build_metadata(self.settings)
+        default_document = build_metadata(self.settings)
+        advertising_document = build_metadata(self.settings, advertise_client_credentials=True)
+        client_store = self.settings.client_store
 
         async def serve_metadata(request: Request) -> Response:
+            in_use = await client_store.grant_types_in_use()
+            document = advertising_document if GrantType.CLIENT_CREDENTIALS in in_use else default_document
             return JSONResponse(document, headers={"Cache-Control": "no-store"})
 
         for path in self.settings.metadata_paths:
             self._add_route(path, Endpoint.METADATA, ["GET"], serve_metadata)
+
+    def _add_resource_metadata_routes(self) -> None:
+        for resource, url in self.settings.resource_metadata_urls.items():
+            body = build_resource_metadata(self.settings, resource).model_dump(mode="json", exclude_none=True)
+
+            async def serve_resource_metadata(request: Request, body: dict[str, object] = body) -> Response:
+                return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+            self._add_route(urlsplit(url).path, Endpoint.METADATA, ["GET"], serve_resource_metadata)
 
     def _add_registration_routes(self) -> None:
         register_url = self.settings.register_url
@@ -264,6 +285,48 @@ class OAuthServer:
             ValueError: If `resource` is not a configured resource.
         """
         return await decode_access_token(self.settings, token, resource)
+
+    def require_token(
+        self, *, resource: str | None = None, scopes: Sequence[str] = (), auto_error: bool = True
+    ) -> Callable[..., Awaitable[AccessTokenClaims | None]]:
+        """Return a FastAPI dependency that admits requests carrying a valid access token for `resource`.
+
+        Use as `claims: Annotated[AccessTokenClaims, Depends(oauth.require_token(resource=R, scopes=["read"]))]`.
+
+        Args:
+            resource: The configured resource the token must be issued for; the only configured
+                resource when None.
+            scopes: Scopes the token must hold; empty accepts any valid token. They need not appear
+                in the configured `scopes`, because `normalize_scope` may grant others to a user
+                client. A `client_credentials` client can never obtain a scope outside its ceiling
+                (its registered scope, else the configured `scopes`); with neither set it can
+                obtain none.
+            auto_error: Raise 401 on a missing or rejected credential; return None when False.
+
+        Returns:
+            A dependency yielding the verified claims.
+
+        Raises:
+            ValueError: If `resource` is None with several resources configured or is not a
+                configured resource, or if `scopes` is a string or holds an invalid scope token.
+        """
+        selected = self.settings.select_resource(resource)
+        if selected is None:
+            if resource is None:
+                raise ValueError("resource is required when more than one resource is configured")
+            raise ValueError(f"resource is not a configured resource: {resource!r}")
+        scope_tuple = validate_scope_list(scopes)
+
+        async def verify(token: str) -> AccessTokenClaims | None:
+            return await self.verify_access_token(token, resource=selected)
+
+        return BearerGuard(
+            verify=verify,
+            resource=selected,
+            scopes=scope_tuple,
+            auto_error=auto_error,
+            resource_metadata_url=self.settings.resource_metadata_urls.get(selected),
+        )
 
     def _add_consent_routes(self) -> None:
         """Register the pending-request details and decision routes.

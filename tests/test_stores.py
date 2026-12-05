@@ -50,7 +50,7 @@ from fastapi_oauth_server.stores import (
     pending_key,
     warn_in_memory_stores,
 )
-from tests.conftest import ServerKwargs
+from tests.conftest import ServerKwargs, machine_client
 
 
 def _client(client_id: str = "c1", **overrides: object) -> ClientRecord:
@@ -1351,3 +1351,206 @@ async def test_redis_store_set_if_absent_concurrent_calls_yield_one_winner(redis
     results = await asyncio.gather(*(redis_store.set_if_absent("k", str(i), timedelta(seconds=60)) for i in range(50)))
 
     assert results.count(True) == 1
+
+
+_MIXES: list[tuple[list[GrantType], AuthMethod]] = [
+    ([GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN], AuthMethod.NONE),
+    ([GrantType.REFRESH_TOKEN], AuthMethod.NONE),
+    ([GrantType.CLIENT_CREDENTIALS], AuthMethod.CLIENT_SECRET_BASIC),
+    ([GrantType.AUTHORIZATION_CODE, GrantType.CLIENT_CREDENTIALS], AuthMethod.CLIENT_SECRET_POST),
+    (
+        [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN, GrantType.CLIENT_CREDENTIALS],
+        AuthMethod.CLIENT_SECRET_BASIC,
+    ),
+]
+
+
+@pytest.mark.unit
+def test_create_client_record_accepts_machine_client_without_redirect_uris() -> None:
+    record = ClientRecord(
+        client_id="m",
+        grant_types=[GrantType.CLIENT_CREDENTIALS],
+        token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_BASIC,
+    )
+
+    assert record.redirect_uris == []
+
+
+@pytest.mark.unit
+def test_create_client_record_accepts_refresh_token_only_grant_with_one_uri() -> None:
+    record = _client(grant_types=[GrantType.REFRESH_TOKEN])
+
+    assert record.grant_types == [GrantType.REFRESH_TOKEN]
+    assert record.redirect_uris == ["https://app.test/cb"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"grant_types": [GrantType.CLIENT_CREDENTIALS], "redirect_uris": []},
+        {"grant_types": [GrantType.AUTHORIZATION_CODE, GrantType.CLIENT_CREDENTIALS]},
+    ],
+)
+def test_create_client_record_refuses_client_credentials_with_auth_method_none(overrides: dict[str, object]) -> None:
+    with pytest.raises(ValidationError, match="needs a confidential token_endpoint_auth_method") as info:
+        _client(token_endpoint_auth_method=AuthMethod.NONE, **overrides)
+
+    assert isinstance(info.value, ValueError)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "grant_types",
+    [
+        [GrantType.AUTHORIZATION_CODE],
+        [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN],
+    ],
+)
+def test_create_client_record_refuses_authorization_code_without_redirect_uris(grant_types: list[GrantType]) -> None:
+    with pytest.raises(ValidationError, match="redirect_uris must list 1 to 10 URIs"):
+        _client(grant_types=grant_types, redirect_uris=[])
+
+
+@pytest.mark.unit
+def test_create_client_record_refuses_authorization_code_plus_client_credentials_without_uris() -> None:
+    with pytest.raises(ValidationError, match="redirect_uris must list 1 to 10 URIs"):
+        _client(
+            grant_types=[GrantType.AUTHORIZATION_CODE, GrantType.CLIENT_CREDENTIALS],
+            token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_BASIC,
+            redirect_uris=[],
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("grant_types", "method"), _MIXES)
+def test_create_client_record_accepts_ten_redirect_uris_for_every_grant_mix(
+    grant_types: list[GrantType], method: AuthMethod
+) -> None:
+    uris = [f"https://a.test/{i}" for i in range(10)]
+
+    record = _client(grant_types=grant_types, token_endpoint_auth_method=method, redirect_uris=uris)
+
+    assert record.redirect_uris == uris
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("grant_types", "method"), _MIXES)
+def test_create_client_record_refuses_eleven_redirect_uris_for_every_grant_mix(
+    grant_types: list[GrantType], method: AuthMethod
+) -> None:
+    uris = [f"https://a.test/{i}" for i in range(11)]
+
+    with pytest.raises(ValidationError):
+        _client(grant_types=grant_types, token_endpoint_auth_method=method, redirect_uris=uris)
+
+
+@pytest.mark.unit
+def test_create_client_record_accepts_authorization_code_plus_client_credentials_with_uri_and_secret() -> None:
+    record = _client(
+        grant_types=[GrantType.AUTHORIZATION_CODE, GrantType.CLIENT_CREDENTIALS],
+        token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_BASIC,
+    )
+
+    assert GrantType.CLIENT_CREDENTIALS in record.grant_types
+    assert record.redirect_uris == ["https://app.test/cb"]
+
+
+@pytest.mark.unit
+def test_parse_client_record_accepts_record_stored_by_previous_release() -> None:
+    stored = (
+        '{"client_id": "legacy", "client_name": "App", "redirect_uris": ["https://app.test/a", "https://app.test/b"],'
+        ' "token_endpoint_auth_method": "client_secret_post", "grant_types": ["authorization_code", "refresh_token"],'
+        ' "scope": "read", "application_type": "web", "logo_uri": null, "client_uri": null,'
+        ' "created_at": "2025-01-02T03:04:05Z", "claimed": false, "disabled": false}'
+    )
+
+    parsed = ClientRecord.model_validate_json(stored)
+
+    assert parsed.client_id == "legacy"
+    assert parsed.redirect_uris == ["https://app.test/a", "https://app.test/b"]
+    assert parsed.token_endpoint_auth_method == AuthMethod.CLIENT_SECRET_POST
+    assert parsed.grant_types == [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]
+    assert parsed.scope == "read"
+    assert parsed.claimed is False
+
+
+class _MinimalClientStore(ClientStore):
+    """A store implementing only the abstract methods."""
+
+    async def get_client(self, client_id: str) -> ClientRecord | None:
+        return None
+
+    async def create_client(self, client: ClientRecord, secret: str | None) -> None:
+        return None
+
+    async def verify_client_secret(self, client_id: str, secret: str) -> bool:
+        return False
+
+    async def mark_client_claimed(self, client_id: str) -> None:
+        return None
+
+    async def delete_client(self, client_id: str) -> None:
+        return None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_grant_types_in_use_defaults_to_empty_on_base_store() -> None:
+    assert await _MinimalClientStore().grant_types_in_use() == frozenset()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_grant_types_in_use_is_empty_for_empty_in_memory_store(client_store: InMemoryClientStore) -> None:
+    assert await client_store.grant_types_in_use() == frozenset()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_grant_types_in_use_returns_union_over_clients(client_store: InMemoryClientStore) -> None:
+    client_store.add(_client("a"))
+    client_store.add(machine_client("m"), "secret")
+
+    assert await client_store.grant_types_in_use() == frozenset(
+        {GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN, GrantType.CLIENT_CREDENTIALS}
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_grant_types_in_use_excludes_disabled_clients(client_store: InMemoryClientStore) -> None:
+    client_store.add(_client("a"))
+    client_store.add(machine_client("m", disabled=True), "secret")
+
+    assert await client_store.grant_types_in_use() == frozenset({GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_grant_types_in_use_follows_clients_created_and_deleted_through_the_store_interface(
+    client_store: InMemoryClientStore,
+) -> None:
+    await client_store.create_client(machine_client("m"), "secret")
+    assert GrantType.CLIENT_CREDENTIALS in await client_store.grant_types_in_use()
+
+    await client_store.delete_client("m")
+
+    assert await client_store.grant_types_in_use() == frozenset()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_grant_types_in_use_follows_replacement_and_purge_of_clients(frozen_clock: list[datetime]) -> None:
+    store = InMemoryClientStore(unclaimed_lifetime=timedelta(hours=1))
+    store.add(machine_client("m"), "secret")
+    store.add(machine_client("m", disabled=True), "secret")
+    assert await store.grant_types_in_use() == frozenset()
+
+    store.add(machine_client("m", claimed=False), "secret")
+    assert await store.grant_types_in_use() == frozenset({GrantType.CLIENT_CREDENTIALS})
+
+    frozen_clock[0] += timedelta(hours=2)
+    await store.create_client(_client("a", claimed=True), None)
+
+    assert await store.grant_types_in_use() == frozenset({GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN})

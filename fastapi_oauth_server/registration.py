@@ -52,6 +52,8 @@ class _RegistrationRequest(BaseModel):
     def _require_authorization_code_grant(self) -> Self:
         if GrantType.AUTHORIZATION_CODE not in self.grant_types:
             raise ValueError("grant_types must include authorization_code")
+        if GrantType.CLIENT_CREDENTIALS in self.grant_types:
+            raise ValueError("grant_types must not include client_credentials")
         return self
 
 

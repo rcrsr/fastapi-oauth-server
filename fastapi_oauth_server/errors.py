@@ -1,7 +1,7 @@
 """OAuth error type with fixed descriptions, a JSON body builder, an HTML error page, and the hook wrapper."""
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from html import escape
 from types import MappingProxyType
 from typing import ParamSpec, TypeVar
@@ -32,6 +32,8 @@ ERROR_DESCRIPTIONS: Mapping[ErrorCode, str] = MappingProxyType(
         ErrorCode.INVALID_REDIRECT_URI: "The redirect URI is invalid or not registered.",
         ErrorCode.INVALID_CLIENT_METADATA: "The client metadata is invalid.",
         ErrorCode.LOGIN_REQUIRED: "The resource owner must sign in first.",
+        ErrorCode.INVALID_TOKEN: "The access token is invalid, expired, or revoked.",
+        ErrorCode.INSUFFICIENT_SCOPE: "The access token lacks a required scope.",
     }
 )
 
@@ -182,6 +184,35 @@ async def call_bool_hook(name: str, hook: Callable[_P, Awaitable[bool]], *args: 
         logger.error("Hook %s returned something other than a bool", name)
         raise OAuthError(ErrorCode.SERVER_ERROR, 500)
     return result
+
+
+async def call_scope_hook(
+    name: str, hook: Callable[_P, Awaitable[object]], *args: _P.args, **kwargs: _P.kwargs
+) -> list[str]:
+    """Call a scope hook through `call_hook`; return its result as a list of scope strings.
+
+    Args:
+        name: The hook's argument name, used in the log record.
+        hook: The hook to call, for example `normalize_scope`.
+        *args: Positional arguments passed to the hook.
+        **kwargs: Keyword arguments passed to the hook.
+
+    Returns:
+        The hook's scopes as a list.
+
+    Raises:
+        OAuthError: `server_error` (500) when the hook raises or returns anything other than a
+            non-str sequence of non-empty, space-free strings; the cause is logged.
+    """
+    result = await call_hook(name, hook, *args, **kwargs)
+    if (
+        isinstance(result, str)
+        or not isinstance(result, Sequence)
+        or not all(isinstance(scope, str) and scope and " " not in scope for scope in result)
+    ):
+        logger.error("Hook %s returned something other than a sequence of scope strings", name)
+        raise OAuthError(ErrorCode.SERVER_ERROR, 500)
+    return list(result)
 
 
 async def read_bounded_body(request: Request, code: ErrorCode) -> bytes:

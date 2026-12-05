@@ -7,9 +7,11 @@ everything on restart and are not shared between processes.
 
 import abc
 import logging
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 from fastapi_oauth_server import models
+from fastapi_oauth_server.constants import GrantType
 from fastapi_oauth_server.crypto import constant_time_equals, generate_id, hash_token
 from fastapi_oauth_server.models import ClientRecord, GrantRecord, RefreshTokenRecord
 
@@ -65,6 +67,17 @@ class ClientStore(abc.ABC):
     @abc.abstractmethod
     async def delete_client(self, client_id: str) -> None:
         """Remove the client. Idempotent."""
+
+    async def grant_types_in_use(self) -> frozenset[GrantType]:
+        """Return the grant types held by stored, enabled clients; drives metadata advertisement.
+
+        The default returns an empty set, so an app store that does not override it never advertises
+        `client_credentials`; the grant still works for clients that hold it.
+
+        The server awaits this on every metadata request, so it must be cheap or cached by the app.
+        An exception makes the metadata request fail with a 500 `server_error`.
+        """
+        return frozenset()
 
 
 class GrantStore(abc.ABC):
@@ -226,6 +239,15 @@ class InMemoryClientStore(ClientStore):
         self._next_sweep: datetime | None = None
         self._clients: dict[str, ClientRecord] = {}
         self._secret_hashes: dict[str, str] = {}
+        self._enabled_grant_counts: Counter[GrantType] = Counter()
+
+    def _remove_client(self, client_id: str) -> None:
+        """Drop the client and its secret hash, and release its grant types from the running counts."""
+        removed = self._clients.pop(client_id, None)
+        self._secret_hashes.pop(client_id, None)
+        if removed is not None and not removed.disabled:
+            self._enabled_grant_counts.subtract(removed.grant_types)
+            self._enabled_grant_counts += Counter()
 
     def add(self, client: ClientRecord, secret: str | None = None) -> None:
         """Store a client synchronously, replacing any client with the same id.
@@ -233,11 +255,18 @@ class InMemoryClientStore(ClientStore):
         This is an upsert meant for seeding; `create_client` refuses an existing id.
         """
         self._purge_expired_unclaimed()
+        self._remove_client(client.client_id)
         self._clients[client.client_id] = client.model_copy(deep=True)
+        if not client.disabled:
+            self._enabled_grant_counts.update(client.grant_types)
         if secret is None:
             self._secret_hashes.pop(client.client_id, None)
         else:
             self._secret_hashes[client.client_id] = hash_token(secret)
+
+    async def grant_types_in_use(self) -> frozenset[GrantType]:
+        """Return the union of `grant_types` over clients that are not disabled, in constant time."""
+        return frozenset(self._enabled_grant_counts)
 
     async def get_client(self, client_id: str) -> ClientRecord | None:
         """Return a copy of the client, or None when absent."""
@@ -269,8 +298,7 @@ class InMemoryClientStore(ClientStore):
 
     async def delete_client(self, client_id: str) -> None:
         """Remove the client and its secret hash."""
-        self._clients.pop(client_id, None)
-        self._secret_hashes.pop(client_id, None)
+        self._remove_client(client_id)
 
     def _purge_expired_unclaimed(self) -> None:
         now = models.utc_now()
@@ -280,8 +308,7 @@ class InMemoryClientStore(ClientStore):
         cutoff = now - self.unclaimed_lifetime
         expired = [cid for cid, c in self._clients.items() if not c.claimed and c.created_at < cutoff]
         for client_id in expired:
-            self._clients.pop(client_id, None)
-            self._secret_hashes.pop(client_id, None)
+            self._remove_client(client_id)
 
 
 class InMemoryGrantStore(GrantStore):

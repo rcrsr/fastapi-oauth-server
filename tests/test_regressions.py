@@ -387,7 +387,7 @@ async def test_return_issuer_audience_subject_and_scope_in_verified_claims(
     claims = await server.verify_access_token(str(tokens["access_token"]), resource=_RESOURCE)
 
     assert claims is not None
-    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id"}
+    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id", "sub_type"}
     assert claims["iss"] == _ISSUER
     assert claims["aud"] == _RESOURCE
     assert claims["sub"] == "u1"

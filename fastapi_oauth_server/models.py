@@ -1,17 +1,22 @@
 """Records, the UTC clock, and the fixed lifetime of authorization codes and pending requests."""
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal, TypedDict, TypeVar
+from typing import Annotated, Literal, Self, TypedDict, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from fastapi_oauth_server.constants import AuthMethod, GrantType
+from fastapi_oauth_server.constants import AuthMethod, GrantType, SubjectType
 
 EPHEMERAL_LIFETIME = timedelta(seconds=600)
 """Fixed lifetime of an authorization code and a pending authorization request."""
 
 _RecordT = TypeVar("_RecordT", bound=BaseModel)
+
+
+def split_scope(scope: str) -> list[str]:
+    """Split a scope value on single spaces, as RFC 6749 separates scope tokens, dropping empty tokens."""
+    return [token for token in scope.split(" ") if token]
 
 
 def utc_now() -> datetime:
@@ -44,7 +49,7 @@ class ClientRecord(BaseModel):
 
     client_id: str = Field(min_length=1, max_length=255)
     client_name: str | None = None
-    redirect_uris: list[str] = Field(min_length=1, max_length=10)
+    redirect_uris: list[str] = Field(default_factory=list, max_length=10)
     token_endpoint_auth_method: AuthMethod = AuthMethod.NONE
     grant_types: list[GrantType] = Field(
         default_factory=lambda: [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]
@@ -63,6 +68,14 @@ class ClientRecord(BaseModel):
         if value is not None and not is_https_url(value):
             raise ValueError("must be an HTTPS URL")
         return value
+
+    @model_validator(mode="after")
+    def _require_consistent_grants(self) -> Self:
+        if GrantType.AUTHORIZATION_CODE in self.grant_types and not self.redirect_uris:
+            raise ValueError("redirect_uris must list 1 to 10 URIs when grant_types includes authorization_code")
+        if GrantType.CLIENT_CREDENTIALS in self.grant_types and self.token_endpoint_auth_method == AuthMethod.NONE:
+            raise ValueError("a client holding client_credentials needs a confidential token_endpoint_auth_method")
+        return self
 
 
 class GrantRecord(BaseModel):
@@ -90,7 +103,12 @@ class RefreshTokenRecord(BaseModel):
 
 
 class AccessTokenClaims(TypedDict):
-    """Claims of an issued access token; extra grant-hook claims ride along beside these keys."""
+    """Claims of an issued access token; extra grant-hook claims ride along beside these keys.
+
+    `sub_type` is `SubjectType.USER` when `sub` is a user id and `SubjectType.CLIENT` when the token
+    came from the client credentials grant and `sub` is the `client_id`. Check it before mapping
+    `sub` to a user.
+    """
 
     iss: str
     sub: str
@@ -101,6 +119,7 @@ class AccessTokenClaims(TypedDict):
     iat: int
     exp: int
     grant_id: str
+    sub_type: SubjectType
 
 
 class PendingAuthorization(BaseModel):

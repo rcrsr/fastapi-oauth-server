@@ -21,6 +21,7 @@ from fastapi_oauth_server import (
     InMemoryClientStore,
     InMemoryGrantStore,
     OAuthServer,
+    SubjectType,
     crypto,
 )
 from fastapi_oauth_server.crypto import (
@@ -349,6 +350,7 @@ class _Harness:
             "iat": issued_at,
             "exp": issued_at + 3600,
             "grant_id": grant.grant_id,
+            "sub_type": "user" if grant.user_id is not None else "client",
         }
         return encode_jwt(claims, self.server.settings.loaded_key)
 
@@ -409,10 +411,11 @@ async def test_verify_access_token_returns_claims_with_user_subject_and_scope_or
 
     assert claims is not None
     assert type(claims) is dict
-    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id"}
+    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id", "sub_type"}
     assert claims["iss"] == _ISSUER
     assert claims["sub"] == "u1"
     assert claims["sub"] != claims["client_id"]
+    assert claims["sub_type"] == SubjectType.USER
     assert claims["aud"] == _RESOURCE_A
     assert claims["client_id"] == "c1"
     assert claims["scope"] == "write read"
@@ -428,7 +431,7 @@ async def test_verify_access_token_accepts_configured_scope_order(hs_harness: _H
     claims = await hs_harness.server.verify_access_token(token, resource=_RESOURCE_A)
 
     assert claims is not None
-    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id"}
+    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id", "sub_type"}
     assert claims["iss"] == _ISSUER
     assert claims["sub"] == "u1"
     assert claims["aud"] == _RESOURCE_A
@@ -750,6 +753,7 @@ async def test_verify_access_token_uses_client_id_as_subject_for_grant_without_u
     assert stored.user_id is None
     assert claims is not None
     assert claims["sub"] == "c1"
+    assert claims["sub_type"] == SubjectType.CLIENT
 
 
 @pytest.mark.integration
@@ -906,3 +910,20 @@ async def test_verify_access_token_returns_none_for_multibyte_token_over_the_byt
     assert len(token) < MAX_ACCESS_TOKEN_BYTES
     assert len(token.encode()) > MAX_ACCESS_TOKEN_BYTES
     assert await hs_harness.server.verify_access_token(token, resource=_RESOURCE_A) is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sub_type", [None, "", "admin", "USER", 1])
+async def test_verify_access_token_rejects_missing_or_unknown_subject_type(
+    hs_harness: _Harness, sub_type: object
+) -> None:
+    token = await hs_harness.access_token()
+    claims = decode_jwt(token, load_signing_key(hs_harness.signing_key))
+    assert claims is not None
+    del claims["sub_type"]
+    if sub_type is not None:
+        claims["sub_type"] = sub_type
+    forged = encode_jwt(claims, load_signing_key(hs_harness.signing_key))
+
+    assert await hs_harness.server.verify_access_token(forged, resource=_RESOURCE_A) is None

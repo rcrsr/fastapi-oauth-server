@@ -40,6 +40,7 @@ Keep `fastapi_oauth_server/` flat: no sub-packages, no `utils`/`helpers` modules
 - Re-raise `OAuthError` bare before any `except Exception`, and chain wrapped errors with `from e`. See `conduct/policies/policy-artifact-python.md` §PY.5.2.
 - Log with lazy `%s` arguments, never f-strings. See `conduct/policies/policy-artifact-python.md` §PY.9.
 - New public-function parameters are keyword-only with a default; changing a token, claim, or store record shape is breaking. See `conduct/policies/policy-product-fastapi-oauth-server.md` §FOAS.3.2.
+- Before 1.0, breaking changes are acceptable and never a reason to decline or defer a fix: make the change, add no compatibility shim or client migration accommodation, and mark it BREAKING in `CHANGELOG.md`. See `conduct/policies/policy-product-fastapi-oauth-server.md` §FOAS.3.1.
 
 ## Testing
 

@@ -53,6 +53,7 @@ _MAX_CACHE_LIFETIME = timedelta(hours=24)
 _DEFAULT_CACHE_LIFETIME = timedelta(minutes=5)
 _CACHE_KEY_PREFIX = "cimd:"
 _DEFAULT_HTTPS_PORT = 443
+_DOCUMENT_GRANT_TYPES = (GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN)
 _URL_SCHEMES = ("https://", "http://")
 _FORBIDDEN_MEMBERS = ("client_secret", "client_secret_expires_at", "jwks", "jwks_uri")
 _SHARED_SECRET_METHODS = frozenset(
@@ -606,14 +607,14 @@ def _build_record(url: str, document: dict[str, object]) -> ClientRecord:
 
 
 def _document_grant_types(document: dict[str, object]) -> list[GrantType]:
-    """Return the grant types a document may use, defaulting to every supported grant.
+    """Return the grant types a document may use, defaulting to authorization_code and refresh_token.
 
     Raises:
         _DocumentError: When the member is malformed or omits authorization_code.
     """
-    declared = _supported_members(document, "grant_types", tuple(GrantType))
+    declared = _supported_members(document, "grant_types", _DOCUMENT_GRANT_TYPES)
     if declared is None:
-        return list(GrantType)
+        return list(_DOCUMENT_GRANT_TYPES)
     grants = [GrantType(value) for value in declared]
     if GrantType.AUTHORIZATION_CODE not in grants:
         raise _DocumentError("grant_types lacks authorization_code")

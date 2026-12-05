@@ -25,6 +25,7 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `on_grant` | no | `None` | Async hook that adds claims when the user approves. |
 | `rate_limit` | no | `None` | Async hook called first on every endpoint. |
 | `extra_metadata_paths` | no | `()` | Further paths that serve the metadata document. |
+| `protected_resource_metadata` | no | `False` | Serve an RFC 9728 Protected Resource Metadata document for each resource and name it in guard challenges; see [Protecting routes](#protecting-routes). |
 
 When any store is left at its default, the server logs one warning per process: in-memory stores lose clients and grants on restart, and they do not share state between processes. The in-memory stores are for development and single-process use. Use app stores for production, and `RedisEphemeralStore` when more than one process serves requests.
 
@@ -69,13 +70,102 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 
 | Path | Kind | How it works | Notes |
 |------|------|--------------|-------|
-| Same-origin | Mode | The resource server runs in the same process and calls `oauth.verify_access_token`. | The call reads the grant and client from the stores every time, so revocation takes effect at once. |
+| Same-origin | Mode | The resource server runs in the same process and calls `oauth.verify_access_token`, or guards routes with `oauth.require_token`. | `require_token` calls `verify_access_token`. The call reads the grant and client from the stores every time, so revocation takes effect at once. |
 | Separate-service | Mode | The resource server verifies the token signature itself, with the shared HS256 secret or the RS256 JWKS. | Revocation latency equals the access-token lifetime: the service cannot see the grant store, so a revoked token stays valid until it expires. Shorten `access_token` to shorten the window. |
 | Pre-registered | Registration | Your app adds a client to the client store before any request. | The client is claimed and never expires. Use `InMemoryClientStore.add`, or create the record in your own store. |
 | Dynamic | Registration | A client posts to the registration endpoint. | On by default. The client starts unclaimed and expires after `unclaimed_client` unless it completes a code exchange. |
 | Client metadata documents | Registration | The client identifier is an HTTPS URL that serves a JSON document. | Off by default; pass `client_metadata=ClientMetadataConfig()`. Clients are public, with authentication method `none`. |
+| Authorization code | Grant | A user approves on your consent page, and the client exchanges the code with PKCE. | A user is present, so tokens carry the user as `sub`. Issues a refresh token when the client holds `refresh_token`. The client selects a resource with `resource`. Needs one to ten redirect URIs. |
+| Client credentials | Grant | A confidential client posts `grant_type=client_credentials` to the token endpoint. | No user is present, and `sub` equals the `client_id`. Never issues a refresh token. The client selects a resource with `resource`, or the only configured one. Needs no redirect URI. Pre-registered only; see [Machine clients](#machine-clients). |
+| RS256 signing | Signing | `signing_key` is an RSA key or PEM, and the server serves `{issuer}/oauth/jwks.json`. | Needs the `rs256` extra. Separate services verify against the JWKS and hold no secret. |
 
 For a separate service, prefer an RSA key: the service verifies tokens against `{issuer}/oauth/jwks.json` and holds no secret.
+
+### Machine clients
+
+A machine client is a confidential client that calls your API as itself with the `client_credentials` grant. Only your app creates one: pre-register it in the client store with `grant_types=[GrantType.CLIENT_CREDENTIALS]`, a secret method, and no redirect URIs.
+
+```python
+import os
+
+from fastapi_oauth_server import AuthMethod, ClientRecord, GrantType
+
+worker = ClientRecord(
+    client_id="nightly-report",
+    token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_BASIC,
+    grant_types=[GrantType.CLIENT_CREDENTIALS],
+    scope="reports:read reports:write",
+)
+# An InMemoryClientStore; an app store passes the secret to create_client instead.
+clients.add(worker, secret=os.environ["NIGHTLY_REPORT_SECRET"])
+```
+
+- A client holding `client_credentials` needs a secret method; `none` fails validation. A client without `authorization_code` may have an empty `redirect_uris` list. Any record that holds `authorization_code` still needs one to ten redirect URIs.
+- App `ClientStore` schemas that require a redirect URI must accept an empty `redirect_uris` list before they store a machine client.
+- Dynamic registration is unchanged: it refuses `client_credentials`, and a registration still requires at least one redirect URI.
+- The token response carries no refresh token, and the `resource` parameter selects the resource (optional when one is configured).
+- The scope ceiling is the client's `scope` tokens. When the client's `scope` is `None`, the ceiling is the configured `scopes` names, and when neither is set, there is no ceiling: every sent scope is refused with `invalid_scope` before `normalize_scope` runs. Register a `scope` on the client or configure `scopes`. An empty `scopes={}` mapping counts as configured: a client without a registered `scope` then has an empty ceiling, so every sent scope is refused, and `scopes_supported` is omitted from metadata.
+- When `scope` is omitted or blank, the token carries the client's `scope` in registered order, or `""` when it is `None`, and `normalize_scope` is not called. This differs from authorize, where the hook also runs when `scope` is omitted.
+- When `scope` is sent, every value must be inside the ceiling or the request fails with `invalid_scope`. `normalize_scope` then receives the de-duplicated list, and its result must also lie inside the ceiling.
+- Unlike authorize, `normalize_scope` runs whenever `scope` is sent, even when every value is a known scope, and a value outside the ceiling fails with `invalid_scope` before the hook runs. Authorize runs the hook only when `scope` is omitted or holds an unknown value.
+- A machine client never obtains a scope outside its ceiling, because the hook's result is checked against the ceiling again, and a client with no ceiling obtains none. `require_token(scopes=[...])` names such a scope only for user clients.
+- Any confidential `client_credentials` client may get a token for any configured resource, as authorize clients may. There is no per-client resource list: use separate servers, or check `aud` or the client id in the route when it matters.
+- A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all. A revoke that lands while a token request is being served makes that request fail with `invalid_grant` instead of returning a token that verification would reject.
+- The server lists `client_credentials` in `grant_types_supported` only when `ClientStore.grant_types_in_use()` includes it. `InMemoryClientStore` reports it automatically. An app store inherits an empty default, so it never advertises the grant; override `grant_types_in_use` to return the grant types of stored, enabled clients. The grant works either way. The server awaits `grant_types_in_use` on every metadata request, so keep it cheap or cache it in the app; if it raises, the metadata request fails with a 500 `server_error`.
+- Identity: a machine token has `sub` equal to its `client_id`, no user, and `sub_type` equal to `SubjectType.CLIENT`; a user token has `SubjectType.USER`. Check `claims["sub_type"]` in route code before mapping `sub` to a user, so a machine client is never taken for a user whose id equals the client id.
+
+### Rolling back
+
+Storing a machine client changes the client record: a record with `redirect_uris=[]` or `client_credentials` fails to parse in an older release. This is BREAKING. Remove machine clients before rolling back to a release without the grant. To advertise `client_credentials` from an app store, override `grant_types_in_use`; the contract has no new abstract method.
+
+## Protecting routes
+
+`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims` (whose `sub_type` tells a user token from a machine token), or `None` for a missing or rejected token when `auto_error=False`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Machine clients](#machine-clients)).
+
+```python
+from typing import Annotated
+
+from fastapi import Depends, FastAPI
+
+from fastapi_oauth_server import AccessTokenClaims
+
+app = FastAPI()
+
+
+@app.get("/reports")
+async def reports(
+    claims: Annotated[
+        AccessTokenClaims,
+        Depends(oauth.require_token(resource="https://api.example.com/mcp", scopes=["reports:read"])),
+    ],
+) -> dict[str, str]:
+    return {"client_id": claims["client_id"]}
+```
+
+A missing or rejected token answers 401 with `WWW-Authenticate: Bearer realm="<resource>"`, plus `error="invalid_token"` and an `error_description` when a token was presented. A token lacking a required scope answers 403 with `error="insufficient_scope"` and `scope="<required scopes>"`. An unexpected verification failure answers 500 and is logged server-side. Construction raises `ValueError` for an unknown resource, no resource with several configured, or an invalid scope.
+
+With `auto_error=False`, a missing or rejected token returns `None` instead of raising, so you can chain another scheme, such as a session cookie, and decide what to do:
+
+```python
+user_claims = oauth.require_token(resource="https://api.example.com/mcp", auto_error=False)
+
+
+async def bearer_or_session(
+    claims: Annotated[AccessTokenClaims | None, Depends(user_claims)],
+    user: Annotated[object, Depends(current_user)],
+) -> object:
+    return claims if claims is not None else user
+```
+
+A token without a required scope still answers 403 with `auto_error=False`.
+
+### Protected Resource Metadata
+
+Pass `protected_resource_metadata=True` to serve an RFC 9728 document for each configured resource at `/.well-known/oauth-protected-resource` plus the resource path; a resource with no path, or the path `/`, uses the bare suffix. The URLs derive from the configured resource identifiers, never from request headers. Each document lists the `resource`, the issuer as its authorization server, `bearer_methods_supported` of `["header"]`, and `scopes_supported` when `scopes` is non-empty. When on, every guard challenge also carries `resource_metadata="<url>"`.
+
+Construction refuses a resource with a query, two resources that map to one path, an `extra_metadata_paths` entry equal to a metadata path, and a resource path containing `{`, `}` or `%`. Whether or not this is on, it refuses non-ASCII characters in `issuer` and `resources`, because both reach `WWW-Authenticate` challenge values.
+
+Root-path note: a path-less resource takes the root URL that `fastapi-mcp-router` also serves. Do not mount both for one path.
 
 ## Stores
 
@@ -89,7 +179,7 @@ The library persists three kinds of state through store contracts, plus short-li
 
 The library stores only hashes of refresh tokens and client secrets. Never persist a plaintext secret.
 
-A grant is the single record for one user, client, and resource. Each completed authorization adds a refresh-token family to it. Presenting an already used refresh token from any family deletes the grant and all its refresh tokens. A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up of the same tuple. A replayed authorization code deletes the grant it produced when the same client presents it; a different client's replay leaves the grant alone: the library keeps a short-lived record of the grant id under the code's hash for the rest of the code's lifetime. Revocation deletes the grant. Access tokens carry a `grant_id` claim, and verification fails once the grant is gone. Token verification never fetches a client metadata document: it accepts a stored, enabled client, or an HTTPS document URL client id while client metadata documents are enabled. The revoke endpoint authenticates the client first, so it may fetch the document of a URL-form client id. Turning documents off is therefore the cut-off for the tokens of document clients. Withdrawing a document does not revoke tokens issued before they expire. Deleting an app-stored client whose id is a document URL does not invalidate its tokens while documents are on.
+A grant is the single record for one user, client, and resource. A machine grant has `user_id=None`, and `None` is a live key: `find_grant` and `upsert_grant` receive it, so an app store must treat it as a value (a SQL unique key does not deduplicate `NULL`) so that one client and resource keep one machine grant. Each completed authorization adds a refresh-token family to it. Presenting an already used refresh token from any family deletes the grant and all its refresh tokens. A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up of the same tuple. A replayed authorization code deletes the grant it produced when the same client presents it; a different client's replay leaves the grant alone: the library keeps a short-lived record of the grant id under the code's hash for the rest of the code's lifetime. Revocation deletes the grant. Access tokens carry a `grant_id` claim, and verification fails once the grant is gone. Token verification never fetches a client metadata document: it accepts a stored, enabled client, or an HTTPS document URL client id while client metadata documents are enabled. The revoke endpoint authenticates the client first, so it may fetch the document of a URL-form client id. Turning documents off is therefore the cut-off for the tokens of document clients. Withdrawing a document does not revoke tokens issued before they expire. Deleting an app-stored client whose id is a document URL does not invalidate its tokens while documents are on.
 
 `EphemeralStore` holds pending requests, authorization codes, short-lived records of redeemed codes (code hash to grant id, kept for the rest of the code's lifetime), and cached client metadata documents under a time-to-live. `get_and_delete` must return a value to exactly one concurrent caller, and `set_if_absent(key, value, ttl)` must store only when the key is absent, returning `True` to exactly one concurrent caller and never overwriting; a pending request's user binding relies on it. An expired key counts as absent, and `ttl` must be positive: a shorter or non-positive `ttl` is raised to one second. Values must not be evicted before their TTL, because a pending request and its user binding live under separate keys, and an independently evicted binding lets another signed-in holder of the request reference bind it; for Redis, use `maxmemory-policy noeviction`. With several processes, use `RedisEphemeralStore` (Redis 6.2 or later, for `GETDEL`; `set_if_absent` uses `SET NX EX`).
 
@@ -153,7 +243,7 @@ async def approve_registration(client: ClientRecord) -> bool:
 
 ### on_grant
 
-`on_grant(user_id, client, scopes, resource)` runs when the user approves. It returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`) and of the token response members are reserved.
+`on_grant(user_id, client, scopes, resource)` runs when the user approves. It returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`, `sub_type`) and of the token response members are reserved.
 
 ```python
 async def on_grant(

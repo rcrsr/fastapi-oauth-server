@@ -4,7 +4,7 @@
 # Module layers; a module imports only from lower layers, as its depends_on lists:
 #   0 constants, crypto
 #   1 models, errors
-#   2 stores
+#   2 stores, bearer
 #   3 redis_store
 #   4 config
 #   5 redirects, metadata
@@ -42,6 +42,14 @@ path = "fastapi_oauth_server.errors"
 depends_on = ["fastapi_oauth_server.constants"]
 
 [[modules]]
+path = "fastapi_oauth_server.bearer"
+depends_on = [
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.models",
+]
+
+[[modules]]
 path = "fastapi_oauth_server.crypto"
 depends_on = []
 
@@ -51,7 +59,11 @@ depends_on = ["fastapi_oauth_server.constants"]
 
 [[modules]]
 path = "fastapi_oauth_server.stores"
-depends_on = ["fastapi_oauth_server.models", "fastapi_oauth_server.crypto"]
+depends_on = [
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.crypto",
+]
 
 [[modules]]
 path = "fastapi_oauth_server.redis_store"
@@ -79,6 +91,7 @@ depends_on = ["fastapi_oauth_server.constants", "fastapi_oauth_server.config"]
 path = "fastapi_oauth_server.server"
 depends_on = [
     "fastapi_oauth_server.authorize",
+    "fastapi_oauth_server.bearer",
     "fastapi_oauth_server.config",
     "fastapi_oauth_server.constants",
     "fastapi_oauth_server.crypto",

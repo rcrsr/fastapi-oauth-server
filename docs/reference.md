@@ -8,6 +8,8 @@ Every public symbol of `fastapi_oauth_server`, with its summary and an example. 
 
 Embedded OAuth 2.1 authorization server; mount `router` on the application.
 
+An empty `scopes={}` mapping counts as configured: a `client_credentials` client without a registered scope then has an empty ceiling and every sent scope is refused, and `scopes_supported` is omitted from metadata. The scopes of `require_token` need not be configured, but a machine client never obtains a scope outside its ceiling, and none without one.
+
 ```python
 from fastapi import FastAPI
 
@@ -19,10 +21,12 @@ oauth = OAuthServer(
     signing_key="a-secret-of-at-least-32-bytes-long!",
     consent_url="https://app.example.com/consent",
     current_user=current_user,
+    protected_resource_metadata=True,  # serves RFC 9728 documents and names them in guard challenges
 )
 app = FastAPI()
 app.include_router(oauth.router)
 claims = await oauth.verify_access_token(token, resource="https://api.example.com/mcp")
+guard = oauth.require_token(resource="https://api.example.com/mcp", scopes=["read"])  # a FastAPI dependency
 ```
 
 ## Configuration
@@ -142,8 +146,10 @@ async def rate_limit(request: Request, endpoint: Endpoint) -> bool:
 
 Persistence of clients and the hashes of their secrets.
 
+The server awaits `grant_types_in_use` on every metadata request, so it must be cheap or cached by the app; if it raises, the metadata request fails with a 500 `server_error`.
+
 ```python
-from fastapi_oauth_server import ClientRecord, ClientStore
+from fastapi_oauth_server import ClientRecord, ClientStore, GrantType
 
 
 class SqlClientStore(ClientStore):
@@ -156,11 +162,16 @@ class SqlClientStore(ClientStore):
     async def mark_client_claimed(self, client_id: str) -> None: ...
 
     async def delete_client(self, client_id: str) -> None: ...
+
+    async def grant_types_in_use(self) -> frozenset[GrantType]:
+        return frozenset({GrantType.CLIENT_CREDENTIALS})  # optional: advertises the grant in metadata
 ```
 
 ### `GrantStore`
 
 Persistence of grants and their refresh tokens.
+
+A machine grant (`client_credentials`) has `user_id=None`; treat `None` as a live key, because a SQL unique key does not deduplicate `NULL`.
 
 ```python
 from datetime import datetime
@@ -256,7 +267,7 @@ ephemeral_store = RedisEphemeralStore("redis://localhost:6379/0", key_prefix="oa
 
 ### `ClientRecord`
 
-A registered OAuth client. The client store owns secrets; the record holds none.
+A registered OAuth client. The client store owns secrets; the record holds none. `redirect_uris` may be empty only when `grant_types` lacks `authorization_code`; a client holding `client_credentials` needs a secret method.
 
 ```python
 from fastapi_oauth_server import AuthMethod, ClientRecord
@@ -265,6 +276,11 @@ client = ClientRecord(
     client_id="my-client",
     redirect_uris=["https://client.example.com/callback"],
     token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_POST,
+)
+machine = ClientRecord(
+    client_id="my-worker",
+    token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_POST,
+    grant_types=["client_credentials"],
 )
 ```
 
@@ -297,7 +313,7 @@ record = RefreshTokenRecord(
 
 ### `AccessTokenClaims`
 
-Claims of an issued access token; extra grant-hook claims ride along beside these keys.
+Claims of an issued access token; extra grant-hook claims ride along beside these keys. `sub_type` is `SubjectType.USER` for a user token and `SubjectType.CLIENT` for a client credentials token, whose `sub` is the `client_id`; check it before mapping `sub` to a user.
 
 ```python
 from fastapi_oauth_server import AccessTokenClaims
@@ -328,6 +344,8 @@ OAuth error codes emitted in error responses.
 from fastapi_oauth_server import ErrorCode
 
 assert ErrorCode.INVALID_GRANT == "invalid_grant"
+assert ErrorCode.INVALID_TOKEN == "invalid_token"
+assert ErrorCode.INSUFFICIENT_SCOPE == "insufficient_scope"
 ```
 
 ### `Endpoint`
@@ -348,6 +366,18 @@ OAuth grant types the server supports.
 from fastapi_oauth_server import GrantType
 
 assert GrantType.REFRESH_TOKEN == "refresh_token"
+assert GrantType.CLIENT_CREDENTIALS == "client_credentials"
+```
+
+### `SubjectType`
+
+Kinds of subject an access token names in its `sub_type` claim.
+
+```python
+from fastapi_oauth_server import SubjectType
+
+assert SubjectType.USER == "user"
+assert SubjectType.CLIENT == "client"
 ```
 
 ## Package
