@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
+from functools import partial
 
 import httpx2
 import pytest
@@ -19,12 +20,12 @@ from fastapi_oauth_server import (
     LifetimeConfig,
     OAuthServer,
 )
-from fastapi_oauth_server.constants import ErrorCode
+from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS
 from fastapi_oauth_server.models import AuthorizationCode, RefreshTokenRecord, serialize_record
 from fastapi_oauth_server.stores import code_key
-from tests.conftest import ServerKwargs, SpyGrantStore
+from tests.conftest import ServerKwargs, SpyGrantStore, machine_client
 
 _TOKEN = "/oauth/token"
 _REDIRECT = "https://app.example.com/cb"
@@ -1071,7 +1072,8 @@ def test_default_registry_maps_both_first_release_grants_to_the_endpoints_own_ha
 
     assert endpoint._handlers["authorization_code"] == endpoint._authorization_code
     assert endpoint._handlers["refresh_token"] == endpoint._refresh_token
-    assert set(endpoint._handlers) == {"authorization_code", "refresh_token"}
+    assert endpoint._handlers["client_credentials"] == endpoint._client_credentials
+    assert set(endpoint._handlers) == {"authorization_code", "refresh_token", "client_credentials"}
 
 
 @pytest.mark.integration
@@ -1277,3 +1279,556 @@ async def test_refresh_deduplicates_repeated_requested_scopes_in_grant_order(
 
     assert response.status_code == 200
     assert response.json()["scope"] == "read write"
+
+
+_R2 = "https://api2.example.com/mcp"
+_machine_client = partial(machine_client, token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_BASIC)
+
+
+def _machine_server(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+    **overrides: object,
+) -> tuple[OAuthServer, httpx2.AsyncClient]:
+    """Build a server over the shared stores with the overrides applied, and an HTTP client for it."""
+    server = OAuthServer(**(server_kwargs | {"client_store": clients, "grant_store": grants} | overrides))
+    app = FastAPI()
+    app.include_router(server.router)
+    return server, make_client(app)
+
+
+async def _machine_token(http: httpx2.AsyncClient, client_id: str = "m1", **form: str) -> httpx2.Response:
+    return await http.post(
+        _TOKEN, data={"grant_type": "client_credentials", **form}, headers=_basic(client_id, _SECRET)
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["client_secret_basic", "client_secret_post"])
+async def test_client_credentials_issues_bearer_token_without_refresh_token(
+    method: str, client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(token_endpoint_auth_method=method), _SECRET)
+    if method == "client_secret_basic":
+        response = await _machine_token(client)
+    else:
+        response = await client.post(
+            _TOKEN, data={"grant_type": "client_credentials", "client_id": "m1", "client_secret": _SECRET}
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["token_type"] == "Bearer"
+    assert "refresh_token" not in body
+    claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
+    assert claims is not None
+    assert claims["sub"] == "m1"
+    assert claims["client_id"] == "m1"
+    assert grants.refresh_records == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("form", "expected"),
+    [({}, "a b"), ({"scope": "b"}, "b"), ({"scope": "b b"}, "b"), ({"scope": "b a"}, "b a")],
+)
+async def test_client_credentials_scope_follows_registered_order_or_request(
+    form: dict[str, str], expected: str, client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer
+) -> None:
+    clients.add(_machine_client(scope="a b"), _SECRET)
+
+    response = await _machine_token(client, **form)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope"] == expected
+    claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
+    assert claims is not None
+    assert claims["scope"] == body["scope"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_scope_uses_normalize_scope_hook_result(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def to_a(requested: object, client: object) -> list[str]:
+        return ["a"] if list(requested) == ["b"] else list(requested)
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    server, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=to_a)
+
+    response = await _machine_token(http, scope="b")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope"] == "a"
+    claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
+    assert claims is not None
+    assert claims["scope"] == "a"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_selects_the_only_configured_resource_as_audience(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+
+    response = await _machine_token(client)
+
+    claims = decode_jwt(response.json()["access_token"], load_signing_key("s" * 32))
+    assert claims is not None
+    assert claims["aud"] == _RESOURCE
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lifetimes", "seconds"), [(None, 3600), (LifetimeConfig(access_token=timedelta(minutes=10)), 600)]
+)
+async def test_client_credentials_token_lives_for_the_configured_access_lifetime(
+    lifetimes: LifetimeConfig | None,
+    seconds: int,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, lifetimes=lifetimes)
+
+    response = await _machine_token(http)
+
+    body = response.json()
+    assert body["expires_in"] == seconds
+    claims = decode_jwt(body["access_token"], load_signing_key("s" * 32))
+    assert claims is not None
+    assert claims["exp"] - claims["iat"] == seconds
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_issues_distinct_tokens_under_a_frozen_clock(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer, frozen_clock: list[datetime]
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+
+    first = (await _machine_token(client)).json()["access_token"]
+    second = (await _machine_token(client)).json()["access_token"]
+
+    assert first != second
+    first_claims = await server.verify_access_token(first, resource=_RESOURCE)
+    second_claims = await server.verify_access_token(second, resource=_RESOURCE)
+    assert first_claims is not None
+    assert second_claims is not None
+    assert first_claims["iat"] == second_claims["iat"]
+    assert first_claims["jti"] != second_claims["jti"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via", ["revoke_endpoint", "delete_grant"])
+async def test_client_credentials_tokens_for_one_resource_share_a_grant_revoked_together(
+    via: str,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+    server, http = _machine_server(server_kwargs, make_client, clients, grants, resources=[_RESOURCE, _R2])
+    first = (await _machine_token(http, resource=_RESOURCE)).json()["access_token"]
+    second = (await _machine_token(http, resource=_RESOURCE)).json()["access_token"]
+    other = (await _machine_token(http, resource=_R2)).json()["access_token"]
+    first_claims = await server.verify_access_token(first, resource=_RESOURCE)
+    second_claims = await server.verify_access_token(second, resource=_RESOURCE)
+    assert first_claims is not None
+    assert second_claims is not None
+    assert first_claims["grant_id"] == second_claims["grant_id"]
+
+    if via == "revoke_endpoint":
+        revoked = await http.post("/oauth/revoke", data={"token": first}, headers=_basic("m1", _SECRET))
+        assert revoked.status_code == 200
+    else:
+        await grants.delete_grant(first_claims["grant_id"])
+
+    assert await server.verify_access_token(first, resource=_RESOURCE) is None
+    assert await server.verify_access_token(second, resource=_RESOURCE) is None
+    assert await server.verify_access_token(other, resource=_R2) is not None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_concurrent_first_requests_share_one_grant(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+
+    first, second = await asyncio.gather(_machine_token(client), _machine_token(client))
+
+    assert first.status_code == second.status_code == 200
+    claims = [await server.verify_access_token(r.json()["access_token"], resource=_RESOURCE) for r in (first, second)]
+    for c in claims:
+        assert c is not None
+    assert claims[0]["grant_id"] == claims[1]["grant_id"]
+    stored = await grants.find_grant(None, "m1", _RESOURCE)
+    assert stored is not None
+    assert stored.grant_id == claims[0]["grant_id"]
+    assert len({g.grant_id for g in grants.grants}) == 1
+
+
+def _assert_nothing_issued(grants: SpyGrantStore) -> None:
+    assert grants.grants == []
+    assert grants.refresh_records == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_scope_outside_the_client_scope_without_echoing_it(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(scope="a"), _SECRET)
+
+    response = await _machine_token(client, scope="a b")
+
+    _assert_error(response, 400, "invalid_scope")
+    assert "b" not in response.json()["error_description"].split()
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", [{}, {"resource": _R2}, {"resource": ""}])
+async def test_client_credentials_refuses_missing_or_unconfigured_resource_with_invalid_target(
+    form: dict[str, str],
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+    resources = [_RESOURCE, "https://api3.example.com/mcp"] if not form else [_RESOURCE]
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, resources=resources)
+
+    response = await _machine_token(http, **form)
+
+    _assert_error(response, 400, "invalid_target")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_repeated_resource_with_invalid_request(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+
+    response = await client.post(
+        _TOKEN,
+        content=f"grant_type=client_credentials&resource={_RESOURCE}&resource={_RESOURCE}",
+        headers=_FORM | _basic("m1", _SECRET),
+    )
+
+    _assert_error(response, 400, "invalid_request")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_public_pre_registered_client(
+    client: httpx2.AsyncClient, grants: SpyGrantStore
+) -> None:
+    response = await client.post(_TOKEN, data={"grant_type": "client_credentials", "client_id": "c1"})
+
+    _assert_error(response, 400, "unauthorized_client")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_public_client_that_skipped_record_validation(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(
+        ClientRecord.model_construct(
+            client_id="p",
+            redirect_uris=[],
+            grant_types=[GrantType.CLIENT_CREDENTIALS],
+            token_endpoint_auth_method=AuthMethod.NONE,
+        )
+    )
+
+    response = await client.post(_TOKEN, data={"grant_type": "client_credentials", "client_id": "p"})
+
+    _assert_error(response, 400, "unauthorized_client")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["no_client_id", "no_secret", "wrong_secret", "unknown_client", "disabled_client"])
+async def test_client_credentials_fails_client_authentication_with_invalid_client(
+    case: str, client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+    clients.add(_machine_client("off", disabled=True), _SECRET)
+    grant = {"grant_type": "client_credentials"}
+    requests = {
+        "no_client_id": {"data": grant},
+        "no_secret": {"data": grant | {"client_id": "m1"}},
+        "wrong_secret": {"data": grant | {"client_id": "m1", "client_secret": "wrong"}},
+        "unknown_client": {"data": grant | {"client_id": "nobody", "client_secret": _SECRET}},
+        "disabled_client": {"data": grant | {"client_id": "off", "client_secret": _SECRET}},
+    }
+
+    response = await client.post(_TOKEN, **requests[case])
+
+    _assert_error(response, 401, "invalid_client")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_failed_basic_attempt_adds_challenge(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, grants: SpyGrantStore
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+
+    response = await client.post(_TOKEN, data={"grant_type": "client_credentials"}, headers=_basic("m1", "wrong"))
+
+    _assert_error(response, 401, "invalid_client")
+    assert response.headers["www-authenticate"] == 'Basic realm="https://auth.example.com"'
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_store_failure_returns_fixed_server_error_and_logs_the_text(
+    client: httpx2.AsyncClient,
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("db secret path")
+
+    monkeypatch.setattr(grants, "upsert_grant", boom)
+    clients.add(_machine_client(), _SECRET)
+
+    with caplog.at_level(logging.ERROR):
+        response = await _machine_token(client)
+
+    _assert_error(response, 500, "server_error")
+    assert "db secret path" not in response.text
+    assert "db secret path" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_without_client_scope_issues_empty_scope(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore, server: OAuthServer
+) -> None:
+    clients.add(_machine_client(scope=None), _SECRET)
+
+    response = await _machine_token(client)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope"] == ""
+    claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
+    assert claims is not None
+    assert claims["scope"] == ""
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scopes", "scope", "status", "expected"),
+    [
+        ({"a": "A", "b": "B"}, "b", 200, "b"),
+        ({"a": "A", "b": "B"}, "z", 400, None),
+        (None, "z", 200, "z"),
+    ],
+)
+async def test_client_credentials_bounds_requested_scope_by_configured_scopes(
+    scopes: dict[str, str] | None,
+    scope: str,
+    status: int,
+    expected: str | None,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    clients.add(_machine_client(scope=None), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, scopes=scopes)
+
+    response = await _machine_token(http, scope=scope)
+
+    assert response.status_code == status
+    if expected is None:
+        _assert_error(response, 400, "invalid_scope")
+        _assert_nothing_issued(grants)
+    else:
+        assert response.json()["scope"] == expected
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_treats_empty_scope_as_omitted(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(_machine_client(scope="a b"), _SECRET)
+
+    response = await _machine_token(client, scope="")
+
+    assert response.status_code == 200
+    assert response.json()["scope"] == "a b"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_issues_deduplicated_scope_in_requested_order(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(_machine_client(scope="a b"), _SECRET)
+
+    response = await _machine_token(client, scope="b b a")
+
+    assert response.status_code == 200
+    assert response.json()["scope"] == "b a"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_normalize_scope_result_outside_the_ceiling(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def widen(requested: object, client: object) -> list[str]:
+        return ["a", "z"]
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=widen)
+
+    response = await _machine_token(http, scope="a")
+
+    _assert_error(response, 400, "invalid_scope")
+    assert "z" not in response.json()["error_description"].split()
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_issues_deduplicated_registered_scope_when_scope_omitted(
+    client: httpx2.AsyncClient, clients: InMemoryClientStore
+) -> None:
+    clients.add(_machine_client(scope="a a b"), _SECRET)
+
+    response = await _machine_token(client)
+
+    assert response.status_code == 200
+    assert response.json()["scope"] == "a b"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_refuses_any_scope_when_configured_scopes_are_empty(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    clients.add(_machine_client(scope=None), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, scopes={})
+
+    response = await _machine_token(http, scope="x")
+
+    _assert_error(response, 400, "invalid_scope")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["a", None])
+async def test_client_credentials_fails_with_server_error_when_normalize_scope_returns_non_sequence(
+    result: str | None,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def bad(requested: object, client: object) -> str | None:
+        return result
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=bad)
+
+    response = await _machine_token(http, scope="a")
+
+    _assert_error(response, 500, "server_error")
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_fails_with_server_error_when_normalize_scope_raises(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def boom(requested: object, client: object) -> list[str]:
+        raise RuntimeError("hook detail")
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=boom)
+
+    with caplog.at_level(logging.ERROR):
+        response = await _machine_token(http, scope="a")
+
+    _assert_error(response, 500, "server_error")
+    assert "hook detail" not in response.text
+    assert "hook detail" in caplog.text
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allow", "status"), [(True, 200), (False, 429)])
+async def test_client_credentials_runs_the_rate_limit_hook_with_the_token_endpoint(
+    allow: bool,
+    status: int,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    seen: list[Endpoint] = []
+
+    async def limit(request: object, endpoint: Endpoint) -> bool:
+        seen.append(endpoint)
+        return allow
+
+    clients.add(_machine_client(), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, rate_limit=limit)
+
+    response = await _machine_token(http)
+
+    assert response.status_code == status
+    assert seen == [Endpoint.TOKEN]
+    if not allow:
+        _assert_error(response, 429, "temporarily_unavailable")
+        _assert_nothing_issued(grants)

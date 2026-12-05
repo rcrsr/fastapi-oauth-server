@@ -23,6 +23,7 @@ from fastapi_oauth_server.config import (
     MetadataResponse,
     ServerSettings,
     validate_config,
+    validate_scope_list,
 )
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
 from fastapi_oauth_server.models import AuthorizationCode, serialize_record
@@ -158,6 +159,28 @@ def test_validate_config_rejects_malformed_bracket_resource_entry() -> None:
     exc_info = _assert_rejected("resources", resources=["https://[bad"])
 
     assert "not a valid URL" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_validate_config_rejects_non_ascii_resource() -> None:
+    exc_info = _assert_rejected("resources", resources=["https://api.example.com/日本"])
+
+    assert "ASCII" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_validate_config_rejects_non_ascii_issuer() -> None:
+    exc_info = _assert_rejected("issuer", issuer="https://auth.example.com/日本")
+
+    assert "ASCII" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_validate_config_freezes_resource_metadata_urls() -> None:
+    settings = _build(protected_resource_metadata=True)
+
+    with pytest.raises(TypeError):
+        cast("dict[str, str]", settings.resource_metadata_urls)["x"] = "y"
 
 
 @pytest.mark.unit
@@ -824,3 +847,89 @@ def test_validate_config_rejects_non_text_signing_key_naming_argument() -> None:
 )
 def test_validate_config_rejects_wrong_container_types(argument: str, overrides: dict[str, object]) -> None:
     _assert_rejected(argument, **overrides)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("resource", "metadata_url"),
+    [
+        ("https://api.example.com/v1", "https://api.example.com/.well-known/oauth-protected-resource/v1"),
+        ("https://api.example.com/v1/", "https://api.example.com/.well-known/oauth-protected-resource/v1/"),
+        ("https://api.example.com", "https://api.example.com/.well-known/oauth-protected-resource"),
+        ("https://api.example.com/", "https://api.example.com/.well-known/oauth-protected-resource"),
+    ],
+)
+def test_validate_config_derives_resource_metadata_url(resource: str, metadata_url: str) -> None:
+    settings = _build(resources=[resource], protected_resource_metadata=True)
+
+    assert settings.resource_metadata_urls == {resource: metadata_url}
+
+
+@pytest.mark.unit
+def test_validate_config_leaves_resource_metadata_urls_empty_by_default() -> None:
+    assert _build().resource_metadata_urls == {}
+    assert _build(protected_resource_metadata=False).resource_metadata_urls == {}
+
+
+@pytest.mark.unit
+def test_validate_config_rejects_resource_with_query_naming_argument_and_entry() -> None:
+    exc_info = _assert_rejected(
+        "protected_resource_metadata", resources=["https://api.example.com/v1?x=1"], protected_resource_metadata=True
+    )
+
+    assert "https://api.example.com/v1?x=1" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_validate_config_rejects_resources_sharing_metadata_path_naming_both() -> None:
+    exc_info = _assert_rejected(
+        "protected_resource_metadata",
+        resources=["https://a.example/v1", "https://b.example/v1"],
+        protected_resource_metadata=True,
+    )
+
+    assert "https://a.example/v1" in str(exc_info.value)
+    assert "https://b.example/v1" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_validate_config_rejects_extra_metadata_path_equal_to_derived_path() -> None:
+    exc_info = _assert_rejected(
+        "extra_metadata_paths",
+        resources=["https://x.example/v1"],
+        extra_metadata_paths=["/.well-known/oauth-protected-resource/v1"],
+        protected_resource_metadata=True,
+    )
+
+    assert "/.well-known/oauth-protected-resource/v1" in str(exc_info.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"resources": ["https://api.example.com/v1?x=1"]},
+        {"resources": ["https://a.example/v1", "https://b.example/v1"]},
+        {
+            "resources": ["https://x.example/v1"],
+            "extra_metadata_paths": ["/.well-known/oauth-protected-resource/v1"],
+        },
+    ],
+)
+def test_validate_config_accepts_metadata_conflicts_when_switch_is_off(overrides: dict[str, object]) -> None:
+    settings = _build(**overrides)
+
+    assert settings.resource_metadata_urls == {}
+
+
+@pytest.mark.unit
+def test_validate_scope_list_returns_tuple_of_valid_tokens() -> None:
+    assert validate_scope_list(["read", "write"]) == ("read", "write")
+    assert validate_scope_list(()) == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("scopes", ["read write", "read", None, 5, ["ok", "has space"], ["ok", 3], [""]])
+def test_validate_scope_list_rejects_invalid_value_naming_scopes(scopes: object) -> None:
+    with pytest.raises(ValueError, match="scopes"):
+        validate_scope_list(scopes)

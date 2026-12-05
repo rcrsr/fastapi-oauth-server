@@ -8,7 +8,7 @@ itself raises the first one, so the traceback of every configuration error ends 
 import importlib.util
 import inspect
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
@@ -116,6 +116,22 @@ class ClientMetadataConfig:
     fetch: MetadataFetcher | None = None
 
 
+class _FrozenMapping(Mapping[str, str]):
+    """Read-only string mapping; unlike `MappingProxyType` it survives `dataclasses.asdict` and `copy.deepcopy`."""
+
+    def __init__(self, items: Mapping[str, str]) -> None:
+        self._items = dict(items)
+
+    def __getitem__(self, key: str) -> str:
+        return self._items[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
 @dataclass(frozen=True)
 class ServerSettings:
     """Validated, immutable settings that `validate_config` returns.
@@ -149,6 +165,8 @@ class ServerSettings:
         rate_limit: Optional rate-limit hook.
         dynamic_registration: Whether the registration endpoint is served.
         metadata_paths: Standard metadata paths followed by the extra paths.
+        resource_metadata_urls: Each resource mapped to its Protected Resource Metadata URL;
+            empty when `protected_resource_metadata` is off.
     """
 
     issuer: str
@@ -177,11 +195,26 @@ class ServerSettings:
     rate_limit: RateLimitHook | None
     dynamic_registration: bool
     metadata_paths: tuple[str, ...] = field(default=())
+    resource_metadata_urls: Mapping[str, str] = field(default_factory=lambda: _FrozenMapping({}))
 
     @property
     def algorithm(self) -> str:
         """Return `"HS256"` or `"RS256"`, as chosen by the key type."""
         return self.loaded_key.algorithm
+
+    def select_resource(self, requested: str | None) -> str | None:
+        """Return the resource a request targets, or None when it matches no configured resource.
+
+        Args:
+            requested: The requested resource, or None when the request named none.
+
+        Returns:
+            The only configured resource when `requested` is None, `requested` itself when it is
+            configured, otherwise None. Pure; no I/O.
+        """
+        if requested is None:
+            return self.resources[0] if len(self.resources) == 1 else None
+        return requested if requested in self.resources else None
 
 
 def validate_config(
@@ -203,6 +236,7 @@ def validate_config(
     on_grant: OnGrantHook | None = None,
     rate_limit: RateLimitHook | None = None,
     extra_metadata_paths: Sequence[str] = (),
+    protected_resource_metadata: bool = False,
 ) -> ServerSettings:
     """Validate every server argument and derive the settings the server runs on.
 
@@ -228,6 +262,9 @@ def validate_config(
         on_grant: Optional async grant hook.
         rate_limit: Optional async rate-limit hook.
         extra_metadata_paths: Additional metadata paths to serve.
+        protected_resource_metadata: Derive a Protected Resource Metadata URL for each resource
+            and refuse resources that carry a query, share a derived path, or collide with
+            `extra_metadata_paths`.
 
     Returns:
         The frozen settings.
@@ -247,6 +284,9 @@ def validate_config(
     key_problem = key_or_problem if isinstance(key_or_problem, str) else None
     standard_paths = _standard_metadata_paths(issuer_path)
     routes = _endpoint_routes(base, dynamic_registration, algorithm)
+    resource_urls: dict[str, str] = {}
+    if protected_resource_metadata and _resources_problem(resources) is None:
+        resource_urls = {resource: _resource_metadata_url(resource) for resource in resources}
     problem = _first_problem(
         (
             lambda: _issuer_problem(issuer),
@@ -265,7 +305,8 @@ def validate_config(
             lambda: _hook_problem("approve_registration", approve_registration),
             lambda: _hook_problem("on_grant", on_grant),
             lambda: _hook_problem("rate_limit", rate_limit),
-            lambda: _extra_paths_problem(extra_metadata_paths, standard_paths, routes),
+            lambda: _resource_metadata_problem(resources) if protected_resource_metadata else None,
+            lambda: _extra_paths_problem(extra_metadata_paths, standard_paths, routes, resource_urls),
         )
     )
     if problem is not None:
@@ -303,7 +344,28 @@ def validate_config(
         rate_limit=rate_limit,
         dynamic_registration=dynamic_registration,
         metadata_paths=standard_paths + tuple(extra_metadata_paths),
+        resource_metadata_urls=_FrozenMapping(resource_urls),
     )
+
+
+def validate_scope_list(scopes: object) -> tuple[str, ...]:
+    """Return the scopes of a token guard declaration as a tuple, refusing an invalid one.
+
+    Args:
+        scopes: The declared scopes; a sequence of scope tokens, never a bare string.
+
+    Returns:
+        The scope tokens in order.
+
+    Raises:
+        ValueError: If `scopes` is a string, is not a sequence, or holds an invalid scope token.
+    """
+    if isinstance(scopes, str) or not isinstance(scopes, Sequence):
+        raise ValueError("scopes must be a sequence of scope tokens, not a string")
+    for scope in scopes:
+        if not isinstance(scope, str) or _SCOPE_TOKEN_RE.fullmatch(scope) is None:
+            raise ValueError(f"scopes contains an entry that is not a valid scope token: {scope!r}")
+    return tuple(scopes)
 
 
 def _first_problem(checks: Iterable[Callable[[], str | None]]) -> str | None:
@@ -339,6 +401,8 @@ def _url_problem(name: str, value: object, *, allow_query: bool = False) -> str 
         return f"{name} must be a URL string"
     if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F or char == "\\" for char in value):
         return f"{name} must not contain whitespace, control characters, or backslashes"
+    if not value.isascii():
+        return f"{name} must contain only ASCII characters"
     try:
         parts = urlsplit(value)
         _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
@@ -502,13 +566,50 @@ def _hook_problem(name: str, hook: object) -> str | None:
     return f"{name} must be an async def callable"
 
 
-def _extra_paths_problem(paths: Sequence[str], standard: tuple[str, ...], routes: tuple[str, ...]) -> str | None:
+def _resource_metadata_path(resource: str) -> str:
+    path = urlsplit(resource).path
+    return "/.well-known/oauth-protected-resource" + ("" if path in ("", "/") else path)
+
+
+def _resource_metadata_url(resource: str) -> str:
+    parts = urlsplit(resource)
+    return f"{parts.scheme}://{parts.netloc}{_resource_metadata_path(resource)}"
+
+
+def _resource_metadata_problem(resources: Sequence[str]) -> str | None:
+    owners: dict[str, str] = {}
+    for resource in resources:
+        if "?" in resource:
+            return f"protected_resource_metadata cannot serve a resource that carries a query: {resource!r}"
+        if any(char in urlsplit(resource).path for char in "{}%"):
+            return (
+                f"protected_resource_metadata cannot serve a resource path containing '{{', '}}' or '%': {resource!r}"
+            )
+        path = _resource_metadata_path(resource)
+        if path in owners:
+            return (
+                f"protected_resource_metadata derives the same metadata path {path!r} "
+                f"for resources {owners[path]!r} and {resource!r}"
+            )
+        owners[path] = resource
+    return None
+
+
+def _extra_paths_problem(
+    paths: Sequence[str],
+    standard: tuple[str, ...],
+    routes: tuple[str, ...],
+    resource_urls: Mapping[str, str],
+) -> str | None:
+    derived = {_resource_metadata_path(resource) for resource in resource_urls}
     seen: set[str] = set()
     for path in paths:
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
             return f"extra_metadata_paths entry must start with / and carry no query or fragment: {path!r}"
         if path in standard or path in seen:
             return f"extra_metadata_paths entry duplicates a standard or listed path: {path!r}"
+        if path in derived:
+            return f"extra_metadata_paths entry equals a derived Protected Resource Metadata path: {path!r}"
         if any(_route_matches(route, path) for route in routes):
             return f"extra_metadata_paths entry shadows an endpoint route: {path!r}"
         seen.add(path)

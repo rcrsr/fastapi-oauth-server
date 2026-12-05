@@ -1,20 +1,32 @@
 """Unit tests for the authorization server metadata document and its path list."""
 
+import json
 import logging
 from collections.abc import Callable
-from typing import cast
+from typing import Unpack, cast
+from urllib.parse import urlsplit
 
 import httpx2
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 
-from fastapi_oauth_server import RateLimitHook
-from fastapi_oauth_server.config import ClientMetadataConfig, ServerSettings, validate_config
+from fastapi_oauth_server import (
+    ClientMetadataConfig,
+    ClientRecord,
+    ClientStore,
+    GrantType,
+    InMemoryClientStore,
+    MetadataResponse,
+    OAuthServer,
+    RateLimitHook,
+    cimd,
+)
+from fastapi_oauth_server.config import ServerSettings, validate_config
 from fastapi_oauth_server.constants import Endpoint
-from fastapi_oauth_server.metadata import build_metadata
-from tests.conftest import ServerKwargs
+from fastapi_oauth_server.metadata import ProtectedResourceMetadata, build_metadata, build_resource_metadata
+from tests.conftest import ServerKwargs, machine_client
 
 SECRET = "s" * 32
 
@@ -339,3 +351,456 @@ async def test_hook_returning_none_on_json_endpoint_returns_server_error(
     assert response.status_code == 500
     assert response.json()["error"] == "server_error"
     assert any("rate_limit" in r.getMessage() for r in caplog.records)
+
+
+_METADATA = "/.well-known/oauth-authorization-server"
+_TOKEN = "/oauth/token"
+_REGISTER = "/oauth/register"
+_BASELINE_GRANTS = ["authorization_code", "refresh_token"]
+_ADVERTISED_GRANTS = [*_BASELINE_GRANTS, "client_credentials"]
+_MACHINE_SECRET = "machine-secret"
+_DOCUMENT_URL = "https://docs.example.com/client.json"
+
+
+async def _grants_supported(http: httpx2.AsyncClient) -> list[str]:
+    response = await http.get(_METADATA)
+    assert response.status_code == 200
+    return response.json()["grant_types_supported"]
+
+
+class _DelegatingClientStore(ClientStore):
+    """An app store that wraps another store and does not override `grant_types_in_use`."""
+
+    def __init__(self, inner: InMemoryClientStore) -> None:
+        self._inner = inner
+
+    async def get_client(self, client_id: str) -> ClientRecord | None:
+        return await self._inner.get_client(client_id)
+
+    async def create_client(self, client: ClientRecord, secret: str | None) -> None:
+        await self._inner.create_client(client, secret)
+
+    async def verify_client_secret(self, client_id: str, secret: str) -> bool:
+        return await self._inner.verify_client_secret(client_id, secret)
+
+    async def mark_client_claimed(self, client_id: str) -> None:
+        await self._inner.mark_client_claimed(client_id)
+
+    async def delete_client(self, client_id: str) -> None:
+        await self._inner.delete_client(client_id)
+
+
+class _FailingClientStore(InMemoryClientStore):
+    async def grant_types_in_use(self) -> frozenset[GrantType]:
+        raise RuntimeError("secret store detail")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_lists_default_grants_when_no_client_holds_client_credentials(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    store = InMemoryClientStore()
+    store.add(ClientRecord(client_id="pub", redirect_uris=["https://app.example.com/cb"]))
+    http = make_client(make_app(client_store=store))
+
+    assert await _grants_supported(http) == _BASELINE_GRANTS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_lists_client_credentials_last_after_client_added_post_construction(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    store = InMemoryClientStore()
+    http = make_client(make_app(client_store=store))
+    assert await _grants_supported(http) == _BASELINE_GRANTS
+
+    store.add(machine_client(), _MACHINE_SECRET)
+
+    assert await _grants_supported(http) == _ADVERTISED_GRANTS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_stops_listing_client_credentials_after_holder_is_disabled(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    store = InMemoryClientStore()
+    store.add(machine_client(), _MACHINE_SECRET)
+    http = make_client(make_app(client_store=store))
+    assert await _grants_supported(http) == _ADVERTISED_GRANTS
+
+    store.add(machine_client(disabled=True), _MACHINE_SECRET)
+
+    assert await _grants_supported(http) == _BASELINE_GRANTS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_does_not_list_client_credentials_for_disabled_holder(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    store = InMemoryClientStore()
+    store.add(machine_client(disabled=True), _MACHINE_SECRET)
+    http = make_client(make_app(client_store=store))
+
+    assert await _grants_supported(http) == _BASELINE_GRANTS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_does_not_advertise_for_store_without_override_while_tokens_are_issued(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    inner = InMemoryClientStore()
+    inner.add(machine_client(), _MACHINE_SECRET)
+    http = make_client(make_app(client_store=_DelegatingClientStore(inner)))
+
+    token = await http.post(
+        _TOKEN,
+        data={
+            "grant_type": "client_credentials",
+            "client_id": "m1",
+            "client_secret": _MACHINE_SECRET,
+        },
+    )
+
+    assert token.status_code == 200
+    assert "access_token" in token.json()
+    assert await _grants_supported(http) == _BASELINE_GRANTS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_while_advertising_differs_from_default_only_in_grant_types_supported(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    store = InMemoryClientStore()
+    http = make_client(make_app(client_store=store))
+    default = (await http.get(_METADATA)).json()
+    store.add(machine_client(), _MACHINE_SECRET)
+
+    advertised = (await http.get(_METADATA)).json()
+
+    assert advertised["grant_types_supported"] == _ADVERTISED_GRANTS
+    assert default["grant_types_supported"] == _BASELINE_GRANTS
+    assert {k: v for k, v in advertised.items() if k != "grant_types_supported"} == {
+        k: v for k, v in default.items() if k != "grant_types_supported"
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_returns_500_and_logs_when_grant_types_in_use_raises(
+    make_app: _AppFactory, make_client: _ClientFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    http = make_client(make_app(client_store=_FailingClientStore()))
+
+    with caplog.at_level(logging.ERROR):
+        response = await http.get(_METADATA)
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert "secret store detail" not in response.text
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any(r.exc_info is not None and "secret store detail" in str(r.exc_info[1]) for r in errors)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_lists_no_client_credentials_after_public_dcr_and_document_attempts(
+    make_app: _AppFactory, make_client: _ClientFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def vetted(hostname: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    async def fetch(url: str, address: str) -> MetadataResponse:
+        document = {
+            "client_id": _DOCUMENT_URL,
+            "client_name": "Document App",
+            "redirect_uris": ["https://docs.example.com/cb"],
+        }
+        return MetadataResponse(200, json.dumps(document).encode())
+
+    monkeypatch.setattr(cimd, "_vetted_address", vetted)
+    store = InMemoryClientStore()
+    store.add(ClientRecord(client_id="pub", redirect_uris=["https://app.example.com/cb"]))
+    http = make_client(make_app(client_store=store, client_metadata=ClientMetadataConfig(fetch=fetch)))
+
+    public = await http.post(_TOKEN, data={"grant_type": "client_credentials", "client_id": "pub"})
+    registration = await http.post(
+        _REGISTER,
+        json={
+            "redirect_uris": ["https://app.example.com/cb"],
+            "grant_types": ["authorization_code", "client_credentials"],
+        },
+    )
+    document = await http.post(_TOKEN, data={"grant_type": "client_credentials", "client_id": _DOCUMENT_URL})
+
+    assert (public.status_code, public.json()["error"]) == (400, "unauthorized_client")
+    assert (registration.status_code, registration.json()["error"]) == (400, "invalid_client_metadata")
+    assert (document.status_code, document.json()["error"]) == (400, "unauthorized_client")
+    assert "client_credentials" not in await _grants_supported(http)
+
+
+_PRM_ROOT = "/.well-known/oauth-protected-resource"
+_ISSUER = "https://auth.example.com"
+_R1 = "https://api.example.com/v1"
+_R2 = "https://api.example.com/v2"
+
+
+def _prm_server(server_kwargs: ServerKwargs, **overrides: Unpack[ServerKwargs]) -> OAuthServer:
+    return OAuthServer(**(server_kwargs | overrides))
+
+
+def _prm_path(server: OAuthServer, resource: str) -> str:
+    return urlsplit(server.settings.resource_metadata_urls[resource]).path
+
+
+@pytest.mark.unit
+def test_build_resource_metadata_returns_members_without_scopes_when_none_configured() -> None:
+    document = build_resource_metadata(_settings(protected_resource_metadata=True), "https://api.example.com/mcp")
+
+    assert isinstance(document, ProtectedResourceMetadata)
+    assert document.model_dump(mode="json", exclude_none=True) == {
+        "resource": "https://api.example.com/mcp",
+        "authorization_servers": [_ISSUER],
+        "bearer_methods_supported": ["header"],
+    }
+
+
+@pytest.mark.unit
+def test_build_resource_metadata_lists_scopes_in_declaration_order_when_configured() -> None:
+    settings = _settings(protected_resource_metadata=True, scopes={"items:write": "Write", "items:read": "Read"})
+
+    document = build_resource_metadata(settings, "https://api.example.com/mcp")
+
+    assert document.scopes_supported == ["items:write", "items:read"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_resource_metadata_serves_document_for_each_resource(
+    server_kwargs: ServerKwargs, make_client: _ClientFactory
+) -> None:
+    server = _prm_server(server_kwargs, resources=[_R1, _R2], protected_resource_metadata=True)
+    app = FastAPI()
+    app.include_router(server.router)
+    http = make_client(app)
+
+    responses = {resource: await http.get(_prm_path(server, resource)) for resource in (_R1, _R2)}
+
+    for resource, response in responses.items():
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {
+            "resource": resource,
+            "authorization_servers": [_ISSUER],
+            "bearer_methods_supported": ["header"],
+        }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_resource_metadata_lists_scopes_when_configured(
+    server_kwargs: ServerKwargs, make_client: _ClientFactory
+) -> None:
+    server = _prm_server(
+        server_kwargs, protected_resource_metadata=True, scopes={"items:write": "Write", "items:read": "Read"}
+    )
+    app = FastAPI()
+    app.include_router(server.router)
+    http = make_client(app)
+
+    response = await http.get(_prm_path(server, "https://api.example.com/mcp"))
+
+    assert response.json() == {
+        "resource": "https://api.example.com/mcp",
+        "authorization_servers": [_ISSUER],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["items:write", "items:read"],
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_resource_metadata_omits_scopes_when_mapping_is_empty(
+    server_kwargs: ServerKwargs, make_client: _ClientFactory
+) -> None:
+    server = _prm_server(server_kwargs, protected_resource_metadata=True, scopes={})
+    app = FastAPI()
+    app.include_router(server.router)
+    http = make_client(app)
+
+    response = await http.get(_prm_path(server, "https://api.example.com/mcp"))
+
+    assert response.status_code == 200
+    assert "scopes_supported" not in response.json()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_guard_challenge_names_metadata_url_that_serves_the_document(
+    server_kwargs: ServerKwargs, make_client: _ClientFactory
+) -> None:
+    server = _prm_server(server_kwargs, resources=[_R1, _R2], protected_resource_metadata=True)
+    app = FastAPI()
+    app.include_router(server.router)
+    for resource in (_R1, _R2):
+        guard = server.require_token(resource=resource)
+        app.add_api_route(f"/guarded{urlsplit(resource).path}", lambda: None, dependencies=[Depends(guard)])
+    http = make_client(app)
+
+    for resource in (_R1, _R2):
+        url = server.settings.resource_metadata_urls[resource]
+        denied = await http.get(f"/guarded{urlsplit(resource).path}")
+        document = await http.get(urlsplit(url).path)
+
+        assert denied.status_code == 401
+        challenge = denied.headers["www-authenticate"]
+        assert challenge == f'Bearer realm="{resource}", resource_metadata="{url}"'
+        assert document.json()["resource"] == resource
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_first", [True, False])
+async def test_get_resource_metadata_leaves_stand_in_root_document_unchanged(
+    server_kwargs: ServerKwargs, make_client: _ClientFactory, root_first: bool
+) -> None:
+    server = _prm_server(
+        server_kwargs,
+        resources=["https://api.example.com/mcp", "https://api.example.com/api"],
+        protected_resource_metadata=True,
+    )
+    stand_in = APIRouter()
+
+    @stand_in.get(_PRM_ROOT)
+    async def root_document() -> dict[str, str]:
+        return {"stand_in": "root"}
+
+    app = FastAPI()
+    for router in (stand_in, server.router) if root_first else (server.router, stand_in):
+        app.include_router(router)
+    http = make_client(app)
+
+    root = await http.get(_PRM_ROOT)
+    mcp = await http.get(f"{_PRM_ROOT}/mcp")
+    api = await http.get(f"{_PRM_ROOT}/api")
+
+    assert root.json() == {"stand_in": "root"}
+    for response, resource in ((mcp, "https://api.example.com/mcp"), (api, "https://api.example.com/api")):
+        assert response.json() == {
+            "resource": resource,
+            "authorization_servers": [_ISSUER],
+            "bearer_methods_supported": ["header"],
+        }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_resource_metadata_returns_404_when_switch_off(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    resources = [_R1, _R2]
+    http = make_client(make_app(resources=resources))
+
+    responses = [await http.get(f"{_PRM_ROOT}{urlsplit(resource).path}") for resource in resources]
+
+    assert [response.status_code for response in responses] == [404, 404]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "path"),
+    [
+        ("https://api.example.com", _PRM_ROOT),
+        ("https://x/v1/", f"{_PRM_ROOT}/v1/"),
+    ],
+)
+async def test_get_resource_metadata_serves_resource_at_derived_path(
+    make_app: _AppFactory, make_client: _ClientFactory, resource: str, path: str
+) -> None:
+    http = make_client(make_app(resources=[resource], protected_resource_metadata=True))
+
+    response = await http.get(path)
+
+    assert response.status_code == 200
+    assert response.json()["resource"] == resource
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_resource_metadata_served_when_only_switch_added(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    http = make_client(make_app(protected_resource_metadata=True))
+
+    response = await http.get(f"{_PRM_ROOT}/mcp")
+
+    assert response.status_code == 200
+    assert response.json()["authorization_servers"] == [_ISSUER]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "argument"),
+    [
+        ({"resources": ["https://api.example.com/v1?tenant=a"]}, "protected_resource_metadata"),
+        (
+            {"resources": ["https://api.example.com/v1", "https://other.example.com/v1"]},
+            "protected_resource_metadata",
+        ),
+        ({"extra_metadata_paths": [f"{_PRM_ROOT}/mcp"]}, "extra_metadata_paths"),
+    ],
+)
+def test_oauth_server_rejects_conflicting_resource_metadata_configuration(
+    server_kwargs: ServerKwargs, overrides: dict[str, object], argument: str
+) -> None:
+    arguments = cast(ServerKwargs, server_kwargs | {"protected_resource_metadata": True} | overrides)
+
+    with pytest.raises(ValueError, match=argument):
+        OAuthServer(**arguments)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_resource_metadata_runs_rate_limit_hook_with_metadata_endpoint(
+    server_kwargs: ServerKwargs, make_client: _ClientFactory
+) -> None:
+    seen: list[Endpoint] = []
+
+    async def refuse(request: Request, endpoint: Endpoint) -> bool:
+        seen.append(endpoint)
+        return False
+
+    server = _prm_server(server_kwargs, resources=[_R1, _R2], protected_resource_metadata=True, rate_limit=refuse)
+    app = FastAPI()
+    app.include_router(server.router)
+    http = make_client(app)
+
+    responses = [await http.get(_prm_path(server, resource)) for resource in (_R1, _R2)]
+
+    assert [response.status_code for response in responses] == [429, 429]
+    assert all(response.json()["error"] == "temporarily_unavailable" for response in responses)
+    assert seen == [Endpoint.METADATA, Endpoint.METADATA]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("resource", ["https://api.example.com/{t}", "https://api.example.com/caf%C3%A9"])
+def test_validate_config_rejects_template_or_percent_resource_path_when_metadata_on(resource: str) -> None:
+    with pytest.raises(ValueError, match="protected_resource_metadata") as exc_info:
+        _settings(resources=[resource], protected_resource_metadata=True)
+
+    assert resource in str(exc_info.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("resource", ["https://api.example.com/{t}", "https://api.example.com/caf%C3%A9"])
+def test_validate_config_accepts_template_or_percent_resource_path_when_metadata_off(resource: str) -> None:
+    settings = _settings(resources=[resource])
+
+    assert settings.resources == (resource,)

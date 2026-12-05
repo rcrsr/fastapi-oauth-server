@@ -26,10 +26,16 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, TypeAdapter, ValidationError
 
 from fastapi_oauth_server import cimd, models
-from fastapi_oauth_server.config import NormalizeScopeHook, ServerSettings
+from fastapi_oauth_server.config import ServerSettings
 from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, ErrorCode
 from fastapi_oauth_server.crypto import generate_id, generate_token, is_valid_code_challenge
-from fastapi_oauth_server.errors import OAuthError, call_hook, read_bounded_body, require_json_content_type
+from fastapi_oauth_server.errors import (
+    OAuthError,
+    call_hook,
+    call_scope_hook,
+    read_bounded_body,
+    require_json_content_type,
+)
 from fastapi_oauth_server.models import (
     EPHEMERAL_LIFETIME,
     AuthorizationCode,
@@ -166,6 +172,8 @@ def build_consent_details_handler(settings: ServerSettings) -> Callable[[str, ob
         grant = await settings.grant_store.find_grant(user_id, pending.client_id, pending.resource)
         held = set(grant.scopes) if grant is not None else set()
         descriptions = settings.scopes or {}
+        if pending.redirect_uri is None and not client.redirect_uris:
+            raise OAuthError(ErrorCode.INVALID_REDIRECT_URI)
         redirect_uri = pending.redirect_uri if pending.redirect_uri is not None else client.redirect_uris[0]
         body: dict[str, object] = {
             "request_id": request_id,
@@ -436,13 +444,10 @@ def _first(params: dict[str, list[str]], name: str) -> str | None:
 
 
 def _select_resource(settings: ServerSettings, requested: str | None) -> str:
-    if requested is None:
-        if len(settings.resources) != 1:
-            raise _RedirectableError(ErrorCode.INVALID_TARGET)
-        return settings.resources[0]
-    if requested not in settings.resources:
+    resource = settings.select_resource(requested)
+    if resource is None:
         raise _RedirectableError(ErrorCode.INVALID_TARGET)
-    return requested
+    return resource
 
 
 async def _select_scopes(settings: ServerSettings, requested: list[str] | None, client: ClientRecord) -> list[str]:
@@ -457,7 +462,7 @@ async def _select_scopes(settings: ServerSettings, requested: list[str] | None, 
     hook = settings.normalize_scope
     ceiling = set(client.scope.split()) if client.scope is not None else None
     if hook is not None and (requested is None or unknown):
-        granted = _in_declared_order(configured, await _hook_scopes(hook, requested, client))
+        granted = _in_declared_order(configured, await call_scope_hook("normalize_scope", hook, requested, client))
     elif unknown:
         _warn_unknown_scopes(unknown)
         raise _RedirectableError(ErrorCode.INVALID_SCOPE)
@@ -468,18 +473,6 @@ async def _select_scopes(settings: ServerSettings, requested: list[str] | None, 
     if ceiling is not None and not ceiling.issuperset(granted):
         raise _RedirectableError(ErrorCode.INVALID_SCOPE)
     return granted
-
-
-async def _hook_scopes(hook: NormalizeScopeHook, requested: list[str] | None, client: ClientRecord) -> list[str]:
-    result = await call_hook("normalize_scope", hook, requested, client)
-    if (
-        isinstance(result, str)
-        or not isinstance(result, Sequence)
-        or not all(isinstance(scope, str) and scope and " " not in scope for scope in result)
-    ):
-        logger.error("Hook normalize_scope returned something other than a sequence of scope strings")
-        raise OAuthError(ErrorCode.SERVER_ERROR, 500)
-    return list(result)
 
 
 def _in_declared_order(configured: list[str], values: Sequence[str]) -> list[str]:

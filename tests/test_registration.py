@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 
 from fastapi_oauth_server import InMemoryClientStore
 from fastapi_oauth_server.constants import ErrorCode
-from fastapi_oauth_server.errors import OAuthError, read_bounded_body
+from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError, read_bounded_body
 from fastapi_oauth_server.models import ClientRecord
 
 _REGISTER = "/oauth/register"
@@ -63,6 +63,7 @@ def _assert_refused(response: httpx2.Response, code: str, store: _SpyClientStore
     assert response.status_code == 400
     assert set(response.json()) == {"error", "error_description"}
     assert response.json()["error"] == code
+    assert response.json()["error_description"] == ERROR_DESCRIPTIONS[ErrorCode(code)]
     assert response.headers["cache-control"] == "no-store"
     assert store.created == []
 
@@ -706,3 +707,40 @@ async def test_register_client_refuses_non_json_content_type_and_stores_no_clien
     response = await client.post(_REGISTER, data=data, content=content, headers=headers)
 
     _assert_refused(response, "invalid_client_metadata", store)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_client_with_one_redirect_uri_and_default_grants_returns_created(
+    client: httpx2.AsyncClient,
+) -> None:
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 201
+    assert response.json()["grant_types"] == ["authorization_code", "refresh_token"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "grant_types",
+    [["authorization_code", "client_credentials"], ["client_credentials"]],
+)
+async def test_register_client_refuses_client_credentials_without_calling_hook_or_store(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    grant_types: list[str],
+) -> None:
+    approved: list[ClientRecord] = []
+
+    async def approve(record: ClientRecord) -> bool:
+        approved.append(record)
+        return True
+
+    client = make_client(make_app(client_store=store, approve_registration=approve))
+
+    response = await client.post(_REGISTER, json=_body(grant_types=grant_types))
+
+    _assert_refused(response, "invalid_client_metadata", store)
+    assert approved == []

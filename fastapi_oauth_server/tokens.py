@@ -28,7 +28,7 @@ from fastapi_oauth_server.crypto import (
     hash_token,
     verify_pkce_s256,
 )
-from fastapi_oauth_server.errors import OAuthError, read_bounded_body
+from fastapi_oauth_server.errors import OAuthError, call_scope_hook, read_bounded_body
 from fastapi_oauth_server.models import (
     EPHEMERAL_LIFETIME,
     AccessTokenClaims,
@@ -56,7 +56,7 @@ class TokenEndpoint:
     """The token endpoint of one server, with its grant registry."""
 
     def __init__(self, settings: ServerSettings) -> None:
-        """Create the endpoint with the first-release grants registered.
+        """Create the endpoint with the authorization_code, refresh_token, and client_credentials grants registered.
 
         Args:
             settings: The validated server settings.
@@ -65,6 +65,7 @@ class TokenEndpoint:
         self._handlers: dict[str, GrantHandler] = {}
         self._register(GrantType.AUTHORIZATION_CODE.value, self._authorization_code)
         self._register(GrantType.REFRESH_TOKEN.value, self._refresh_token)
+        self._register(GrantType.CLIENT_CREDENTIALS.value, self._client_credentials)
 
     def _register(self, grant_type: str, handler: GrantHandler) -> None:
         """Add a handler for a grant type, leaving every other handler untouched."""
@@ -191,6 +192,47 @@ class TokenEndpoint:
         if secret is None or not await self._settings.client_store.verify_client_secret(client_id, secret):
             raise OAuthError(ErrorCode.INVALID_CLIENT)
         return client
+
+    async def _client_credentials(self, form: Mapping[str, str], client: ClientRecord) -> dict[str, object]:
+        """Issue an access token to a confidential client acting as itself, with no refresh token."""
+        settings = self._settings
+        if client.token_endpoint_auth_method == AuthMethod.NONE:
+            raise OAuthError(ErrorCode.UNAUTHORIZED_CLIENT)
+        resource = settings.select_resource(form.get("resource"))
+        if resource is None:
+            raise OAuthError(ErrorCode.INVALID_TARGET)
+        scopes = await self._machine_scopes(form.get("scope"), client)
+        grants = settings.grant_store
+        grant = await grants.find_grant(None, client.client_id, resource)
+        if grant is None or not set(scopes) <= set(grant.scopes):
+            held = grant.scopes if grant is not None else []
+            widened = _widened_scopes(list(settings.scopes or {}), held, scopes)
+            grant = await grants.upsert_grant(None, client.client_id, resource, widened, {})
+        return await self._issue_tokens(grant, scopes, generate_id(), None, issue_refresh=False)
+
+    async def _machine_scopes(self, scope: str | None, client: ClientRecord) -> list[str]:
+        """Decide the scopes of a client_credentials request within the client's ceiling.
+
+        The ceiling is the client's registered scopes, else the configured scopes, else unbounded.
+        An empty `scopes={}` mapping counts as configured and gives an empty ceiling, so a client
+        without registered scopes has every requested scope refused, as the authorize endpoint does.
+        An omitted or blank `scope` yields the client's registered scopes, de-duplicated in
+        first-seen order, without calling the hook.
+        """
+        registered = list(dict.fromkeys(client.scope.split())) if client.scope is not None else None
+        configured = list(self._settings.scopes) if self._settings.scopes is not None else None
+        ceiling = set(registered) if registered is not None else set(configured) if configured is not None else None
+        if scope is None or not scope.split():
+            return registered or []
+        scopes = list(dict.fromkeys(scope.split()))
+        if ceiling is not None and not ceiling.issuperset(scopes):
+            raise OAuthError(ErrorCode.INVALID_SCOPE)
+        hook = self._settings.normalize_scope
+        if hook is not None:
+            scopes = list(dict.fromkeys(await call_scope_hook("normalize_scope", hook, scopes, client)))
+            if ceiling is not None and not ceiling.issuperset(scopes):
+                raise OAuthError(ErrorCode.INVALID_SCOPE)
+        return scopes
 
     async def _authorization_code(self, form: Mapping[str, str], client: ClientRecord) -> dict[str, object]:
         """Exchange an authorization code for an access token and a new refresh family."""

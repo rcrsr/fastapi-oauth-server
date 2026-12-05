@@ -14,6 +14,7 @@ class GrantType(StrEnum):
 
     AUTHORIZATION_CODE = "authorization_code"
     REFRESH_TOKEN = "refresh_token"
+    CLIENT_CREDENTIALS = "client_credentials"
 
 
 class AuthMethod(StrEnum):
@@ -41,6 +42,8 @@ class ErrorCode(StrEnum):
     INVALID_REDIRECT_URI = "invalid_redirect_uri"
     INVALID_CLIENT_METADATA = "invalid_client_metadata"
     LOGIN_REQUIRED = "login_required"
+    INVALID_TOKEN = "invalid_token"
+    INSUFFICIENT_SCOPE = "insufficient_scope"
 
 
 class Endpoint(StrEnum):

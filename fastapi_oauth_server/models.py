@@ -1,10 +1,10 @@
 """Records, the UTC clock, and the fixed lifetime of authorization codes and pending requests."""
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal, TypedDict, TypeVar
+from typing import Annotated, Literal, Self, TypedDict, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator, model_validator
 
 from fastapi_oauth_server.constants import AuthMethod, GrantType
 
@@ -44,7 +44,7 @@ class ClientRecord(BaseModel):
 
     client_id: str = Field(min_length=1, max_length=255)
     client_name: str | None = None
-    redirect_uris: list[str] = Field(min_length=1, max_length=10)
+    redirect_uris: list[str] = Field(default_factory=list, max_length=10)
     token_endpoint_auth_method: AuthMethod = AuthMethod.NONE
     grant_types: list[GrantType] = Field(
         default_factory=lambda: [GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]
@@ -63,6 +63,14 @@ class ClientRecord(BaseModel):
         if value is not None and not is_https_url(value):
             raise ValueError("must be an HTTPS URL")
         return value
+
+    @model_validator(mode="after")
+    def _require_consistent_grants(self) -> Self:
+        if GrantType.AUTHORIZATION_CODE in self.grant_types and not self.redirect_uris:
+            raise ValueError("redirect_uris must list 1 to 10 URIs when grant_types includes authorization_code")
+        if GrantType.CLIENT_CREDENTIALS in self.grant_types and self.token_endpoint_auth_method == AuthMethod.NONE:
+            raise ValueError("a client holding client_credentials needs a confidential token_endpoint_auth_method")
+        return self
 
 
 class GrantRecord(BaseModel):

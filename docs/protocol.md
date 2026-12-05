@@ -18,8 +18,13 @@ Endpoint paths below assume an issuer with no path. With an issuer such as `http
 | Revocation | `POST /oauth/revoke` | 200, empty body |
 | Registration | `POST /oauth/register` (when dynamic registration is on) | 201 JSON |
 | JWKS | `GET /oauth/jwks.json` (RS256 only) | 200 JSON |
+| Protected Resource Metadata | `GET /.well-known/oauth-protected-resource{resource path}` for each configured resource, when `protected_resource_metadata` is on; a resource with no path or `/` uses the bare suffix | 200 JSON |
 
 Every response, the JWKS included, carries `Cache-Control: no-store`. Every request body is limited to 16 KiB.
+
+### Protected Resource Metadata
+
+The document of a resource (RFC 9728) has these members: `resource` (the configured identifier, verbatim), `authorization_servers` (`[issuer]`), `bearer_methods_supported` (`["header"]`), and `scopes_supported` (the configured scope names, only when `scopes` is set). Every URL derives from the configured resource identifiers.
 
 ### Authorization request
 
@@ -58,7 +63,7 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 }
 ```
 
-`POST /oauth/authorize/decision` takes a strict JSON body and requires `Content-Type: application/json`; any other media type is refused with `invalid_request`: `request_id` (string), `approved` (boolean), and optionally `scopes` (list of strings, a subset of the requested scopes). It returns `{"redirect_url": "..."}`: with `code`, `state`, and `iss` on approval, or with `error=access_denied` on denial. An approval whose `scopes` is not a subset of the requested scopes is refused with `invalid_request`; an empty list is a valid subset and issues a code with no scopes. An unknown, expired, or foreign request id is `invalid_request` with status 404.
+`POST /oauth/authorize/decision` takes a strict JSON body and requires `Content-Type: application/json`; any other media type is refused with `invalid_request`: `request_id` (string), `approved` (boolean), and optionally `scopes` (list of strings, a subset of the requested scopes). It returns `{"redirect_url": "..."}`: with `code`, `state`, and `iss` on approval, or with `error=access_denied` on denial. An approval whose `scopes` is not a subset of the requested scopes is refused with `invalid_request`; an empty list is a valid subset and issues a code with no scopes. An unknown, expired, or foreign request id is `invalid_request` with status 404. The details endpoint answers `invalid_redirect_uri` when the request carried no `redirect_uri` and the client holds no registered redirect URI.
 
 ### Token endpoint
 
@@ -68,6 +73,7 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 |-------|------------|
 | `authorization_code` | `code`, `redirect_uri` (when the request carried one), `code_verifier`, optional `resource` and `scope` |
 | `refresh_token` | `refresh_token`, optional `scope` (a subset of the grant) and `resource` |
+| `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id` |
 
 A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up authorization of the same tuple. A client whose registered grant types lack `refresh_token` receives no `refresh_token` in the response.
 
@@ -95,7 +101,7 @@ Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their
 
 `POST /oauth/register` requires `Content-Type: application/json` (any other media type is `invalid_client_metadata`) and takes a JSON object of RFC 7591 client metadata: `redirect_uris` (required), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types`, `application_type` (`web` or `native`), `logo_uri`, and `client_uri`. It refuses `jwks` and `jwks_uri`, and it never stores a requested `scope`. The 201 response returns `client_id`, `client_id_issued_at`, the accepted metadata, and, for secret-holding methods, `client_secret` with `client_secret_expires_at` of 0. A client that never completes a code exchange expires after 24 hours by default.
 
-A registration whose `grant_types` lacks `authorization_code` is refused with `invalid_client_metadata`.
+A registration whose `grant_types` lacks `authorization_code` is refused with `invalid_client_metadata`, and so is one whose `grant_types` includes `client_credentials`: machine clients are pre-registered only.
 
 ## Error codes
 
@@ -116,7 +122,11 @@ Errors from JSON endpoints use the body `{"error": "<code>", "error_description"
 | `invalid_client_metadata` | 400 | Registration metadata is invalid or refused |
 | `login_required` | 401 | The user must sign in first |
 | `temporarily_unavailable` | 429 | A `rate_limit` hook refused the request |
+| `invalid_token` | 401 | A route guard rejected the access token as invalid, expired, or revoked |
+| `insufficient_scope` | 403 | A route guard found the token lacking a required scope |
 | `server_error` | 500 | An unexpected failure or a failing hook; the cause is logged server-side |
+
+The route guard (`require_token`) answers with a JSON body `{"detail": "<fixed text>"}` and one `WWW-Authenticate` challenge (RFC 6750): `Bearer realm="<resource>"` for a missing credential; with `error="invalid_token", error_description="<fixed text>"` added for a rejected token (401); with `error="insufficient_scope", error_description="<fixed text>", scope="<required scopes>"` added for a missing scope (403). When `protected_resource_metadata` is on, each challenge ends with `resource_metadata="<metadata URL>"`.
 
 ## Metadata fields
 
@@ -130,7 +140,7 @@ Errors from JSON endpoints use the body `{"error": "<code>", "error_description"
 | `jwks_uri` | `{issuer}/oauth/jwks.json`; only with an RSA key |
 | `response_types_supported` | `["code"]` |
 | `response_modes_supported` | `["query"]` |
-| `grant_types_supported` | `["authorization_code", "refresh_token"]` |
+| `grant_types_supported` | `["authorization_code", "refresh_token"]`, with `"client_credentials"` appended when `ClientStore.grant_types_in_use()` includes it |
 | `token_endpoint_auth_methods_supported` | `["none", "client_secret_post", "client_secret_basic"]` |
 | `revocation_endpoint_auth_methods_supported` | The same three methods |
 | `code_challenge_methods_supported` | `["S256"]` |

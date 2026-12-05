@@ -16,11 +16,14 @@ from fastapi import FastAPI, Header
 
 from fastapi_oauth_server import (
     ApproveRegistrationHook,
+    AuthMethod,
     ClientMetadataConfig,
+    ClientRecord,
     ClientStore,
     EphemeralStore,
     GrantRecord,
     GrantStore,
+    GrantType,
     InMemoryGrantStore,
     LifetimeConfig,
     NormalizeScopeHook,
@@ -33,6 +36,18 @@ from fastapi_oauth_server import (
 
 HS256_SECRET = "s" * 32
 REDIRECT_URI = "https://app.example.com/cb"
+
+
+def machine_client(client_id: str = "m1", **overrides: object) -> ClientRecord:
+    """Build a client_credentials client with a secret-post auth method; overrides replace any field."""
+    fields: dict[str, object] = {
+        "client_id": client_id,
+        "redirect_uris": [],
+        "grant_types": [GrantType.CLIENT_CREDENTIALS],
+        "token_endpoint_auth_method": AuthMethod.CLIENT_SECRET_POST,
+    }
+    fields.update(overrides)
+    return ClientRecord.model_validate(fields)
 
 
 async def _current_user() -> str | None:
@@ -84,6 +99,7 @@ class ServerKwargs(TypedDict, total=False):
     on_grant: OnGrantHook | None
     rate_limit: RateLimitHook | None
     extra_metadata_paths: Sequence[str]
+    protected_resource_metadata: bool
 
 
 @pytest.fixture(name="hs256_key")

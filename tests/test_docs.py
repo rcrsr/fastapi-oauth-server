@@ -1,6 +1,7 @@
 """Tests for the documentation: the quickstart runs, the reference covers every public symbol, and pages hold."""
 
 import ast
+import hashlib
 import inspect
 import itertools
 import re
@@ -26,6 +27,7 @@ ISSUER = "https://auth.example.com"
 REDIRECT = "https://client.example.com/callback"
 SESSION = {"cookie": "session_user=u1"}
 EXPECTED_SYMBOL_COUNT = 25
+QUICKSTART_SHA256 = "3fcacd3cf506258e9dde23e512f930e6fd59e710f1fdf47917e24bc64e2fc956"
 
 
 def _read(relative: str) -> str:
@@ -64,6 +66,13 @@ def _docstring_summary(name: str) -> str | None:
     else:
         doc = _attribute_docstrings().get(name)
     return doc.strip().splitlines()[0] if doc and doc.strip() else None
+
+
+def _mode_table_rows() -> list[str]:
+    guide = _read("docs/guide.md")
+    section = re.search(r"^## Modes and registration paths\s*$(.*?)(?=^## |\Z)", guide, flags=re.DOTALL | re.MULTILINE)
+    assert section is not None
+    return [line for line in section.group(1).splitlines() if line.startswith("|")]
 
 
 def _reference_section(name: str) -> str | None:
@@ -204,6 +213,90 @@ def test_guide_has_one_mode_table_stating_separate_service_revocation_latency() 
 
 
 @pytest.mark.unit
+def test_quickstart_page_is_unchanged_from_the_pinned_digest() -> None:
+    digest = hashlib.sha256((ROOT / "docs/quickstart.md").read_bytes()).hexdigest()
+
+    assert digest == QUICKSTART_SHA256
+
+
+@pytest.mark.unit
+def test_readme_first_paragraph_names_rest_apis_and_mcp_clients() -> None:
+    paragraph = re.search(r"^# .*?\n\n(.+?)\n\n", _read("README.md"), flags=re.DOTALL)
+
+    assert paragraph is not None
+    assert "REST APIs" in paragraph.group(1)
+    assert "MCP clients" in paragraph.group(1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("label", "statements"),
+    [
+        (
+            "Authorization code",
+            (
+                "A user is present",
+                "Issues a refresh token when the client holds `refresh_token`.",
+                "The client selects a resource with `resource`.",
+                "Needs one to ten redirect URIs.",
+            ),
+        ),
+        (
+            "Client credentials",
+            (
+                "No user is present",
+                "Never issues a refresh token.",
+                "The client selects a resource with `resource`, or the only configured one.",
+                "Needs no redirect URI.",
+            ),
+        ),
+    ],
+)
+def test_guide_grant_row_states_user_refresh_resource_and_redirects(label: str, statements: tuple[str, ...]) -> None:
+    rows = [row for row in _mode_table_rows() if row.startswith(f"| {label} |")]
+
+    assert len(rows) == 1
+    for statement in statements:
+        assert statement in rows[0]
+
+
+@pytest.mark.unit
+def test_guide_mode_table_keeps_one_separator_and_the_signing_row() -> None:
+    rows = _mode_table_rows()
+
+    assert len([line for line in rows if set(line) <= set("|- ")]) == 1
+    assert len([row for row in rows if row.startswith("| RS256 signing |")]) == 1
+
+
+@pytest.mark.unit
+def test_guide_states_client_store_schemas_accept_empty_redirect_uris_and_registration_needs_one() -> None:
+    guide = " ".join(_read("docs/guide.md").split())
+
+    assert "must accept an empty `redirect_uris` list" in guide
+    assert "a registration still requires at least one redirect URI" in guide
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "member"),
+    [
+        ("OAuthServer", "require_token"),
+        ("OAuthServer", "protected_resource_metadata"),
+        ("ClientStore", "grant_types_in_use"),
+        ("ClientStore", "CLIENT_CREDENTIALS"),
+        ("GrantType", "CLIENT_CREDENTIALS"),
+        ("ErrorCode", "INVALID_TOKEN"),
+        ("ErrorCode", "INSUFFICIENT_SCOPE"),
+    ],
+)
+def test_reference_entry_shows_new_member_in_a_python_block(name: str, member: str) -> None:
+    section = _reference_section(name)
+
+    assert section is not None
+    assert any(member in block for block in _python_blocks(section))
+
+
+@pytest.mark.unit
 def test_guide_store_section_lists_three_tables_with_atomic_operations() -> None:
     guide = _read("docs/guide.md")
     section = re.search(r"^## Stores\s*$(.*?)(?=^## |\Z)", guide, flags=re.DOTALL | re.MULTILINE)
@@ -250,6 +343,17 @@ def test_changelog_keeps_breaking_rule_and_every_breaking_entry_has_migration_an
     for entry in entries:
         assert re.search(r"[Mm]igration", entry)
         assert re.search(r"https://github\.com/\S+/pull/\d+", entry)
+
+
+@pytest.mark.unit
+def test_changelog_unreleased_holds_breaking_entry_naming_client_record_and_redirect_uris() -> None:
+    changelog = _read("CHANGELOG.md")
+    unreleased = re.search(r"^## \[Unreleased\]\s*$(.*?)(?=^## \[|\Z)", changelog, flags=re.DOTALL | re.MULTILINE)
+    assert unreleased is not None
+
+    entries = [line for line in unreleased.group(1).splitlines() if "**BREAKING**" in line]
+
+    assert any("`ClientRecord" in entry and "`redirect_uris`" in entry for entry in entries)
 
 
 @pytest.mark.unit

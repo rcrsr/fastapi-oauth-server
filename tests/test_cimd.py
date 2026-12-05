@@ -29,7 +29,7 @@ from fastapi_oauth_server.cimd import (
 from fastapi_oauth_server.config import ClientMetadataConfig, ServerSettings, validate_config
 from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import encode_jwt
-from fastapi_oauth_server.errors import OAuthError
+from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError
 from fastapi_oauth_server.models import CachedClientMetadata, ClientRecord, serialize_record, utc_now
 from fastapi_oauth_server.stores import InMemoryClientStore, InMemoryEphemeralStore
 from tests.conftest import ServerKwargs
@@ -2035,3 +2035,35 @@ def test_lookup_resolves_literal_ip_to_stream_addresses() -> None:
         assert info[0] == socket.AF_INET
         assert info[1] == socket.SOCK_STREAM
         assert info[4] == (_PUBLIC_IP, 8443)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param(_document(), id="grant-types-omitted"),
+        pytest.param(_document(grant_types=["authorization_code", "client_credentials"]), id="grant-types-listed"),
+    ],
+)
+async def test_client_credentials_refuses_document_client_with_unauthorized_client(
+    document: dict[str, object],
+    remote: _Remote,
+    document_server: OAuthServer,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    remote.serve(document)
+    app = FastAPI()
+    app.include_router(document_server.router)
+    http = make_client(app)
+
+    response = await http.post("/oauth/token", data={"grant_type": "client_credentials", "client_id": _URL})
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "error": "unauthorized_client",
+        "error_description": ERROR_DESCRIPTIONS[ErrorCode.UNAUTHORIZED_CLIENT],
+    }
+    assert "access_token" not in response.json()
+    grant_store = document_server.settings.grant_store
+    assert await grant_store.find_grant(None, _URL, _RESOURCE) is None

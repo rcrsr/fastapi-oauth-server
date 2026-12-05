@@ -10,6 +10,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from fastapi_oauth_server import models
+from fastapi_oauth_server.constants import GrantType
 from fastapi_oauth_server.crypto import constant_time_equals, generate_id, hash_token
 from fastapi_oauth_server.models import ClientRecord, GrantRecord, RefreshTokenRecord
 
@@ -65,6 +66,17 @@ class ClientStore(abc.ABC):
     @abc.abstractmethod
     async def delete_client(self, client_id: str) -> None:
         """Remove the client. Idempotent."""
+
+    async def grant_types_in_use(self) -> frozenset[GrantType]:
+        """Return the grant types held by stored, enabled clients; drives metadata advertisement.
+
+        The default returns an empty set, so an app store that does not override it never advertises
+        `client_credentials`; the grant still works for clients that hold it.
+
+        The server awaits this on every metadata request, so it must be cheap or cached by the app.
+        An exception makes the metadata request fail with a 500 `server_error`.
+        """
+        return frozenset()
 
 
 class GrantStore(abc.ABC):
@@ -238,6 +250,10 @@ class InMemoryClientStore(ClientStore):
             self._secret_hashes.pop(client.client_id, None)
         else:
             self._secret_hashes[client.client_id] = hash_token(secret)
+
+    async def grant_types_in_use(self) -> frozenset[GrantType]:
+        """Return the union of `grant_types` over clients that are not disabled."""
+        return frozenset(g for client in self._clients.values() if not client.disabled for g in client.grant_types)
 
     async def get_client(self, client_id: str) -> ClientRecord | None:
         """Return a copy of the client, or None when absent."""
