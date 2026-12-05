@@ -167,7 +167,7 @@ async def on_grant(
 
 `rate_limit(request, endpoint)` runs first on every endpoint, before `current_user`. Return True to allow and False to refuse the request with `temporarily_unavailable` and status 429. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500. `endpoint` is an `Endpoint` member.
 
-When client metadata documents are on, each document client id that is not cached costs one outbound fetch on `/authorize`, `/token`, `/revoke`, and the consent details and decision routes (`Endpoint.CONSENT`), and the server does not limit that rate itself. Return False for `Endpoint.AUTHORIZE`, `Endpoint.TOKEN`, `Endpoint.REVOKE`, and `Endpoint.CONSENT` to bound it.
+When client metadata documents are on, each document client id that is not cached costs one outbound fetch on `/authorize`, `/token`, `/revoke`, and the consent details and decision routes (`Endpoint.CONSENT`), and the server bounds fetch concurrency (8 at once per event loop, which is one per uvicorn worker process) but not rate; `rate_limit` remains the rate control. Return False for `Endpoint.AUTHORIZE`, `Endpoint.TOKEN`, `Endpoint.REVOKE`, and `Endpoint.CONSENT` to bound it.
 
 Set `rate_limit` for public deployments: an unauthenticated `/authorize` stores a pending record per request, and an open `/register` stores a client per request.
 

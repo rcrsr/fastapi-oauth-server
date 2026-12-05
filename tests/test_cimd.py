@@ -1,10 +1,14 @@
 """Tests for client metadata documents: URL checks, address vetting, pinned fetch, cache, resolution."""
 
 import asyncio
+import gc
 import json
 import logging
 import socket
+import threading
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Unpack
 
@@ -71,7 +75,7 @@ class _Remote:
             await asyncio.sleep(self.delay)
         return httpx.Response(self.status, content=self.body, headers=self.headers)
 
-    async def getaddrinfo(self, host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
+    def getaddrinfo(self, host: str, port: int) -> list[tuple[object, ...]]:
         self.lookups.append(host)
         return [
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in self.addresses.get(host, [host])
@@ -81,7 +85,7 @@ class _Remote:
 @pytest_asyncio.fixture(name="remote")
 async def remote_fixture(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[_Remote]:
     remote = _Remote()
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", remote.getaddrinfo)
+    monkeypatch.setattr(cimd, "_lookup", remote.getaddrinfo)
     monkeypatch.setattr(cimd, "_make_transport", lambda: httpx.MockTransport(remote.handle))
     yield remote
 
@@ -218,8 +222,8 @@ def test_is_document_client_id_accepts_only_checked_https_urls(client_id: str, e
         ("no-cache, max-age=300", None),
         ("max-age=0", None),
         ("max-age=abc", None),
-        ("public", None),
-        (None, None),
+        ("public", timedelta(minutes=5)),
+        (None, timedelta(minutes=5)),
     ],
 )
 def test_cache_lifetime_follows_cache_control(header: str | None, expected: timedelta | None) -> None:
@@ -331,10 +335,10 @@ async def test_fetch_client_document_refuses_when_any_resolved_address_is_specia
 async def test_fetch_client_document_refuses_unresolvable_host(
     remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def failing(host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
+    def failing(host: str, port: int) -> list[tuple[object, ...]]:
         raise socket.gaierror("no such host")
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", failing)
+    monkeypatch.setattr(cimd, "_lookup", failing)
 
     error = await _refusal(config, cache)
 
@@ -597,6 +601,27 @@ async def test_fetch_client_document_caches_for_max_age(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_fetch_client_document_caches_document_without_max_age_for_five_minutes(
+    remote: _Remote,
+    config: ClientMetadataConfig,
+    cache: InMemoryEphemeralStore,
+    frozen_clock: list[datetime],
+) -> None:
+    remote.headers = {}
+
+    await fetch_client_document(_URL, config, cache)
+    frozen_clock[0] = frozen_clock[0] + timedelta(seconds=299)
+    await fetch_client_document(_URL, config, cache)
+    assert len(remote.requests) == 1
+
+    frozen_clock[0] = frozen_clock[0] + timedelta(seconds=2)
+    await fetch_client_document(_URL, config, cache)
+
+    assert len(remote.requests) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize("max_age", [10 * 24 * 3600, 99999999999999999999])
 async def test_fetch_client_document_caps_cache_at_24_hours(
     max_age: int,
@@ -620,7 +645,10 @@ async def test_fetch_client_document_caps_cache_at_24_hours(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers", [{}, {"Cache-Control": "no-store"}, {"Cache-Control": "no-cache"}])
+@pytest.mark.parametrize(
+    "headers",
+    [{"Cache-Control": "no-store"}, {"Cache-Control": "no-cache"}, {"Cache-Control": "max-age=0"}],
+)
 async def test_fetch_client_document_does_not_cache_without_cacheable_header(
     remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, headers: dict[str, str]
 ) -> None:
@@ -1294,10 +1322,10 @@ async def test_fetch_client_document_stops_reading_at_size_limit_plus_one(
                 served.append(1)
                 yield b"x" * 100
 
-    async def getaddrinfo(host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
+    def getaddrinfo(host: str, port: int) -> list[tuple[object, ...]]:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, port))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(cimd, "_lookup", getaddrinfo)
     monkeypatch.setattr(
         cimd,
         "_make_transport",
@@ -1555,3 +1583,455 @@ async def test_fetch_client_document_refuses_cached_document_with_unsupported_gr
 
     assert error.code == ErrorCode.INVALID_CLIENT
     assert any("no longer valid" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_bounds_hung_lookups_to_dedicated_pool(
+    cache: InMemoryEphemeralStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    guard = threading.Lock()
+    active = 0
+    peak = 0
+    thread_names: list[str] = []
+
+    def hung(host: str, port: int) -> list[tuple[object, ...]]:
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+            thread_names.append(threading.current_thread().name)
+        try:
+            release.wait(timeout=30)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, port))]
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(cimd, "_lookup", hung)
+    config = ClientMetadataConfig(timeout=timedelta(milliseconds=100))
+
+    try:
+        for _ in range(2):
+            errors = await asyncio.gather(*(_refusal(config, cache) for _ in range(10)))
+            assert all(error.code == ErrorCode.INVALID_CLIENT for error in errors)
+    finally:
+        release.set()
+
+    assert peak <= 8
+    assert thread_names
+    assert all(name.startswith("cimd-dns") for name in thread_names)
+
+
+def _serve_each_path(monkeypatch: pytest.MonkeyPatch, remote: _Remote, delay: float = 0.0) -> dict[str, int]:
+    """Serve a valid document per request path; return the live and peak concurrent request counts."""
+    counts = {"active": 0, "peak": 0}
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        remote.requests.append(request)
+        counts["active"] += 1
+        counts["peak"] = max(counts["peak"], counts["active"])
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+            url = f"https://client.example.com{request.url.path}"
+            return httpx.Response(remote.status, content=json.dumps(_document(client_id=url)).encode())
+        finally:
+            counts["active"] -= 1
+
+    monkeypatch.setattr(cimd, "_make_transport", lambda: httpx.MockTransport(handle))
+    return counts
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_caps_concurrent_fetches_at_eight(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counts = _serve_each_path(monkeypatch, remote, delay=0.05)
+    urls = [f"https://client.example.com/c{i}.json" for i in range(12)]
+
+    records = await asyncio.gather(*(fetch_client_document(url, config, cache) for url in urls))
+
+    assert [record.client_id for record in records] == urls
+    assert len(remote.requests) == 12
+    assert counts["peak"] <= 8
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_shares_one_fetch_between_concurrent_callers(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore
+) -> None:
+    remote.delay = 0.05
+
+    records = await asyncio.gather(*(fetch_client_document(_URL, config, cache) for _ in range(10)))
+
+    assert len(remote.requests) == 1
+    assert len({id(record) for record in records}) == 10
+    assert all(record.client_id == _URL for record in records)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_validates_shared_document_once(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builds: list[str] = []
+    original = cimd._build_record
+
+    def counting(url: str, document: dict[str, object]) -> ClientRecord:
+        builds.append(url)
+        return original(url, document)
+
+    monkeypatch.setattr(cimd, "_build_record", counting)
+    remote.delay = 0.05
+
+    records = await asyncio.gather(*(fetch_client_document(_URL, config, cache) for _ in range(3)))
+
+    assert len(builds) == 1
+    assert len({id(record) for record in records}) == 3
+    assert records[0] == records[1] == records[2]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_shares_one_refusal_between_concurrent_callers(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    remote.status = 404
+    remote.delay = 0.05
+    caplog.set_level(logging.WARNING, logger="fastapi_oauth_server.cimd")
+
+    errors = await asyncio.gather(*(_refusal(config, cache) for _ in range(10)))
+
+    assert len(remote.requests) == 1
+    assert all(error.code == ErrorCode.INVALID_CLIENT for error in errors)
+    assert len([r for r in caplog.records if "refused" in r.getMessage()]) == 1
+
+    await _refusal(config, cache)
+
+    assert len(remote.requests) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_keeps_shared_fetch_when_first_caller_is_cancelled(
+    remote: _Remote, config: ClientMetadataConfig, cache: InMemoryEphemeralStore
+) -> None:
+    remote.delay = 0.1
+    first = asyncio.create_task(fetch_client_document(_URL, config, cache))
+    await asyncio.sleep(0.02)
+    second = asyncio.create_task(fetch_client_document(_URL, config, cache))
+    await asyncio.sleep(0.02)
+
+    first.cancel()
+    record = await second
+
+    assert record.client_id == _URL
+    assert len(remote.requests) == 1
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_returns_document_uncached_when_cache_is_full(
+    remote: _Remote,
+    config: ClientMetadataConfig,
+    cache: InMemoryEphemeralStore,
+    frozen_clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _serve_each_path(monkeypatch, remote)
+    monkeypatch.setattr(cimd, "_MAX_CACHED_DOCUMENTS", 2)
+    caplog.set_level(logging.WARNING, logger="fastapi_oauth_server.cimd")
+    url1, url2, url3 = (f"https://client.example.com/c{i}.json" for i in (1, 2, 3))
+
+    await fetch_client_document(url1, config, cache)
+    await fetch_client_document(url2, config, cache)
+    record = await fetch_client_document(url3, config, cache)
+    await fetch_client_document(url3, config, cache)
+
+    assert record.client_id == url3
+    assert await cache.get(cimd._cache_key(url3)) is None
+    assert await cache.get(cimd._cache_key(url1)) is not None
+    assert await cache.get(cimd._cache_key(url2)) is not None
+    assert len(remote.requests) == 4
+    assert len([r for r in caplog.records if "cache is full" in r.getMessage()]) == 1
+    assert "c3.json" not in caplog.text
+
+    stale = CachedClientMetadata(document={"client_id": url1}, expires_at=utc_now() + timedelta(seconds=60))
+    await cache.set(cimd._cache_key(url1), serialize_record(stale), timedelta(seconds=60))
+    await fetch_client_document(url1, config, cache)
+    await fetch_client_document(url1, config, cache)
+    assert len(remote.requests) == 5
+
+    frozen_clock[0] = frozen_clock[0] + timedelta(seconds=301)
+    await fetch_client_document(url3, config, cache)
+    await fetch_client_document(url3, config, cache)
+
+    assert await cache.get(cimd._cache_key(url3)) is not None
+    assert len(remote.requests) == 6
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_refuses_within_timeout_when_every_slot_is_held(
+    remote: _Remote, cache: InMemoryEphemeralStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    release = asyncio.Event()
+    entered: list[str] = []
+
+    async def fetch(url: str, address: str) -> MetadataResponse:
+        if "hold" in url:
+            entered.append(url)
+            await release.wait()
+        return MetadataResponse(200, json.dumps(_document(client_id=url)).encode())
+
+    caplog.set_level(logging.WARNING, logger="fastapi_oauth_server.cimd")
+    holders = [
+        asyncio.create_task(
+            fetch_client_document(f"https://client.example.com/hold{i}.json", ClientMetadataConfig(fetch=fetch), cache)
+        )
+        for i in range(8)
+    ]
+    try:
+        while len(entered) < 8:
+            await asyncio.sleep(0.01)
+
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(OAuthError) as raised:
+            await fetch_client_document(
+                "https://client.example.com/ninth.json",
+                ClientMetadataConfig(timeout=timedelta(milliseconds=100), fetch=fetch),
+                cache,
+            )
+        elapsed = asyncio.get_running_loop().time() - started
+    finally:
+        release.set()
+        await asyncio.gather(*holders)
+
+    assert raised.value.code == ErrorCode.INVALID_CLIENT
+    assert elapsed < 2.0
+    assert any("fetch timed out" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.integration
+def test_fetch_client_document_releases_loop_after_contended_fetches_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        cimd,
+        "_lookup",
+        lambda host, port: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, port))],
+    )
+    peak = 0
+
+    async def scenario() -> tuple[weakref.ref[asyncio.AbstractEventLoop], weakref.ref[InMemoryEphemeralStore]]:
+        nonlocal peak
+        running = 0
+
+        async def fetch(url: str, address: str) -> MetadataResponse:
+            nonlocal peak, running
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.05)
+            running -= 1
+            return MetadataResponse(200, json.dumps(_document(client_id=url)).encode())
+
+        store = InMemoryEphemeralStore()
+        config = ClientMetadataConfig(fetch=fetch)
+        urls = [f"https://client.example.com/c{i}.json" for i in range(9)]
+        await asyncio.gather(*(fetch_client_document(url, config, store) for url in urls))
+        return weakref.ref(asyncio.get_running_loop()), weakref.ref(store)
+
+    loop_ref, store_ref = asyncio.run(scenario())
+    gc.collect()
+
+    assert peak == 8
+    assert loop_ref() is None
+    assert store_ref() is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_keeps_cap_when_one_held_slot_frees(
+    remote: _Remote, cache: InMemoryEphemeralStore
+) -> None:
+    gates = {i: asyncio.Event() for i in range(10)}
+    running = 0
+    peak = 0
+    entered: list[int] = []
+
+    async def fetch(url: str, address: str) -> MetadataResponse:
+        nonlocal running, peak
+        index = int(url.rsplit("/h", 1)[1].removesuffix(".json"))
+        running += 1
+        peak = max(peak, running)
+        entered.append(index)
+        try:
+            await gates[index].wait()
+        finally:
+            running -= 1
+        return MetadataResponse(200, json.dumps(_document(client_id=url)).encode())
+
+    config = ClientMetadataConfig(fetch=fetch)
+    tasks = [
+        asyncio.create_task(fetch_client_document(f"https://client.example.com/h{i}.json", config, cache))
+        for i in range(8)
+    ]
+    try:
+        while len(entered) < 8:
+            await asyncio.sleep(0.01)
+        gates[0].set()
+        await tasks[0]
+        tasks += [
+            asyncio.create_task(fetch_client_document(f"https://client.example.com/h{i}.json", config, cache))
+            for i in (8, 9)
+        ]
+        while len(entered) < 9:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        assert peak <= 8
+        assert running == 8
+    finally:
+        for gate in gates.values():
+            gate.set()
+        await asyncio.gather(*tasks)
+
+    assert peak <= 8
+
+
+@dataclass
+class _CountingFetcher:
+    """Eq dataclass, so instances are unhashable; counts calls."""
+
+    calls: int = 0
+
+    async def __call__(self, url: str, address: str) -> MetadataResponse:
+        self.calls += 1
+        await asyncio.sleep(0.05)
+        return MetadataResponse(200, json.dumps(_document(client_id=url)).encode())
+
+
+class _UnhashableStore(InMemoryEphemeralStore):
+    """Identity equality with no `__hash__`, so instances are unhashable."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unhashable", ["fetcher", "store"])
+async def test_fetch_client_document_accepts_unhashable_fetcher_and_store(unhashable: str, remote: _Remote) -> None:
+    with pytest.raises(TypeError):
+        hash(_UnhashableStore())
+    fetcher = _CountingFetcher()
+    store: InMemoryEphemeralStore = _UnhashableStore() if unhashable == "store" else InMemoryEphemeralStore()
+    config = ClientMetadataConfig(fetch=fetcher)
+
+    records = await asyncio.gather(*(fetch_client_document(_URL, config, store) for _ in range(3)))
+    cached_record = await fetch_client_document(_URL, config, store)
+
+    assert [r.client_id for r in (*records, cached_record)] == [_URL] * 4
+    assert fetcher.calls == 1
+    assert await store.get(cimd._cache_key(_URL)) is not None
+
+
+class _FailingSetStore(InMemoryEphemeralStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_set = True
+
+    async def set(self, key: str, value: str, ttl: timedelta) -> None:
+        if self.fail_set:
+            raise RuntimeError("store write failed")
+        await super().set(key, value, ttl)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_client_document_releases_cache_slot_when_store_write_fails(
+    remote: _Remote, config: ClientMetadataConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_each_path(monkeypatch, remote, delay=0.05)
+    monkeypatch.setattr(cimd, "_MAX_CACHED_DOCUMENTS", 1)
+    store = _FailingSetStore()
+    url_a = "https://client.example.com/a.json"
+    url_b = "https://client.example.com/b.json"
+
+    results = await asyncio.gather(
+        *(fetch_client_document(url_a, config, store) for _ in range(3)), return_exceptions=True
+    )
+
+    assert isinstance(results[0], RuntimeError)
+    assert results[1] is results[0]
+    assert results[2] is results[0]
+    assert len(remote.requests) == 1
+
+    store.fail_set = False
+    await fetch_client_document(url_b, config, store)
+
+    assert await store.get(cimd._cache_key(url_b)) is not None
+
+
+class _OneFailingWriteStore(InMemoryEphemeralStore):
+    """Fail the write whose call index equals `fail_call`, once the other write has landed."""
+
+    def __init__(self, fail_call: int) -> None:
+        super().__init__()
+        self.fail_call = fail_call
+        self.calls = 0
+        self.written = asyncio.Event()
+
+    async def set(self, key: str, value: str, ttl: timedelta) -> None:
+        index = self.calls
+        self.calls += 1
+        if index == self.fail_call:
+            await self.written.wait()
+            raise RuntimeError("store write failed")
+        await super().set(key, value, ttl)
+        self.written.set()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_call", [1, 0], ids=["fails_after_other_write", "fails_while_other_write_lands"])
+async def test_fetch_client_document_keeps_cache_slot_when_write_fails_beside_live_entry(
+    fail_call: int, remote: _Remote, config: ClientMetadataConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_each_path(monkeypatch, remote, delay=0.05)
+    monkeypatch.setattr(cimd, "_MAX_CACHED_DOCUMENTS", 1)
+    store = _OneFailingWriteStore(fail_call)
+    other_config = ClientMetadataConfig()
+    url_a = "https://client.example.com/a.json"
+    url_b = "https://client.example.com/b.json"
+
+    async with asyncio.timeout(5):
+        results = await asyncio.gather(
+            fetch_client_document(url_a, config, store),
+            fetch_client_document(url_a, other_config, store),
+            return_exceptions=True,
+        )
+    await fetch_client_document(url_b, config, store)
+
+    failures = [result for result in results if isinstance(result, RuntimeError)]
+    records = [result for result in results if isinstance(result, ClientRecord)]
+    assert len(failures) == 1
+    assert [record.client_id for record in records] == [url_a]
+    assert await store.get(cimd._cache_key(url_a)) is not None
+    assert await store.get(cimd._cache_key(url_b)) is None
+    assert len(remote.requests) == 3
+
+
+@pytest.mark.unit
+def test_lookup_resolves_literal_ip_to_stream_addresses() -> None:
+    infos = cimd._lookup(_PUBLIC_IP, 8443)
+
+    assert infos
+    for info in infos:
+        assert info[0] == socket.AF_INET
+        assert info[1] == socket.SOCK_STREAM
+        assert info[4] == (_PUBLIC_IP, 8443)

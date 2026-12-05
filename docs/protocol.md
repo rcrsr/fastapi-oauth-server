@@ -155,7 +155,7 @@ Draft requirements and recommendations the server follows:
 - The server intersects the document's `grant_types` and `response_types` with the values it supports (`authorization_code` and `refresh_token`; `code`) and refuses the client with `invalid_client` when either intersection is empty. When the document declares `grant_types`, the client may use only the grant types in the intersection (§6).
 - A refused or unreachable document fails the authorization request on an error page and never redirects to the client. At the token and revocation endpoints it fails with `invalid_client`, for transient failures too; the draft allows status 503 in that case (§6.1).
 - Invalid documents and errors are never cached (§6.2).
-- Caching follows the `Cache-Control` header (`max-age`, `no-store`, `no-cache`), and the effective duration is capped (§6.2).
+- Caching follows the `Cache-Control` header (`max-age`, `no-store`, `no-cache`), and the effective duration is capped (§6.2). A response without `max-age` is cached for a 5-minute default, as the draft recommends a minimum duration when none is indicated; only `Cache-Control` is read and an `Expires` header is still ignored.
 - The size read is bounded; the draft recommends 5 kilobytes (§10.11).
 - A fetch is refused when the host resolves to a special-use address (RFC 6890) (§10.7).
 - The server metadata includes `client_id_metadata_document_supported` when documents are on (§8).
@@ -163,7 +163,6 @@ Draft requirements and recommendations the server follows:
 Where the server departs from a draft recommendation:
 
 - A URL with a query component is accepted and fetched with its query; the draft says the URL should not contain one (§3).
-- A response without `Cache-Control`, or without a positive `max-age`, is not cached; the draft recommends a minimum cache duration when none is indicated (§6.2). Only `Cache-Control` is read; an `Expires` header is ignored.
 - Once a cached copy has expired, a failed refetch refuses the client instead of falling back to the expired copy; the draft says transient failures should not discard previously cached valid metadata (§6.1).
 
 Beyond the draft, this server adds the following (the draft permits one of `jwks` or `jwks_uri`, and authentication methods other than `none`; this server permits neither):
@@ -174,6 +173,10 @@ Beyond the draft, this server adds the following (the draft permits one of `jwks
 - A declared `grant_types` whose intersection lacks `authorization_code` is refused with `invalid_client`. Every client obtains its first tokens through the authorization code flow, so a client limited to `refresh_token` could never exchange a code. The draft requires only a non-empty intersection (§6).
 - The host is resolved first and refused unless every address is globally routable; the connection goes to the vetted address with the hostname as `Host` and TLS server name.
 - The response must not be content-encoded and is at most 5120 bytes; the whole fetch lasts at most 5 seconds.
-- A valid document is cached for its `Cache-Control` `max-age`, at most 24 hours, and never when the header carries `no-store` or `no-cache`.
+- A valid document is cached for its `Cache-Control` `max-age`, at most 24 hours. With no `Cache-Control` header, or one without `max-age`, it is cached for 5 minutes. It is not cached when the header carries `no-store` or `no-cache`, or a malformed, zero, or negative `max-age`.
+- At most 8 document fetches run at once per event loop (one per uvicorn worker process), and concurrent requests on one event loop for the same URL through the same server share one fetch.
+- Host lookups run on one dedicated pool of 8 threads per process, so they do not block the event loop.
+- At most 1,024 cache entries written by one event loop and not yet expired are tracked, across every store that loop writes to; once reached, valid documents are served uncached until tracked entries expire.
+- The 5-second limit includes the time spent waiting for a fetch slot.
 
 A refused document returns `invalid_client` with the fixed description; the reason is logged without the body.

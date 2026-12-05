@@ -105,7 +105,7 @@ class ClientMetadataConfig:
     Constructing one validates nothing; the server validates it when it is constructed.
 
     Attributes:
-        timeout: Fetch timeout, above zero and at most 5 seconds.
+        timeout: Fetch timeout, above zero and at most 5 seconds; covers waiting for a fetch slot.
         max_bytes: Maximum document size, 1 to 5120.
         fetch: Fetcher called with the document URL and the vetted IP address; required
             when the `cimd` extra is not installed.

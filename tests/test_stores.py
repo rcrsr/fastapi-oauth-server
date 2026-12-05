@@ -20,7 +20,7 @@ from fakeredis import FakeAsyncRedis, FakeServer
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from fastapi_oauth_server import ClientMetadataConfig, MetadataResponse, OAuthServer, stores
+from fastapi_oauth_server import ClientMetadataConfig, MetadataResponse, OAuthServer, cimd, stores
 from fastapi_oauth_server.cimd import fetch_client_document
 from fastapi_oauth_server.constants import AuthMethod, GrantType
 from fastapi_oauth_server.crypto import hash_token
@@ -1219,10 +1219,10 @@ async def test_expired_code_is_refused_by_store_that_ignores_ttl(
 
 @pytest_asyncio.fixture(name="public_dns")
 async def public_dns_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def getaddrinfo(host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
+    def getaddrinfo(host: str, port: int) -> list[tuple[object, ...]]:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, port))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(cimd, "_lookup", getaddrinfo)
 
 
 @pytest.mark.integration
