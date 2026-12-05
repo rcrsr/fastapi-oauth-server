@@ -1729,7 +1729,7 @@ async def test_decision_without_hook_values_adds_only_standard_claims(
     assert set(body) == {"access_token", "token_type", "expires_in", "scope", "refresh_token"}
     claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
     assert claims is not None
-    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "iat", "exp", "grant_id", "jti"}
+    assert set(claims) == {"iss", "sub", "aud", "client_id", "scope", "iat", "exp", "grant_id", "jti", "sub_type"}
 
 
 @pytest.mark.integration

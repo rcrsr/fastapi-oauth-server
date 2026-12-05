@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response
 
 from fastapi_oauth_server import cimd, models
 from fastapi_oauth_server.config import ServerSettings
-from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
+from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType, SubjectType
 from fastapi_oauth_server.crypto import (
     decode_jwt,
     encode_jwt,
@@ -223,12 +223,12 @@ class TokenEndpoint:
         An omitted or blank `scope` yields the client's registered scopes, de-duplicated in
         first-seen order, without calling the hook.
         """
-        registered = list(dict.fromkeys(_scope_tokens(client.scope))) if client.scope is not None else None
+        registered = list(dict.fromkeys(models.split_scope(client.scope))) if client.scope is not None else None
         configured = list(self._settings.scopes) if self._settings.scopes is not None else None
         ceiling = set(registered) if registered is not None else set(configured) if configured is not None else None
-        if scope is None or not _scope_tokens(scope):
+        if scope is None or not models.split_scope(scope):
             return registered or []
-        scopes = list(dict.fromkeys(_scope_tokens(scope)))
+        scopes = list(dict.fromkeys(models.split_scope(scope)))
         if ceiling is None or not ceiling.issuperset(scopes):
             raise OAuthError(ErrorCode.INVALID_SCOPE)
         hook = self._settings.normalize_scope
@@ -306,7 +306,7 @@ class TokenEndpoint:
         if not verify_pkce_s256(form.get("code_verifier", ""), record.code_challenge):
             raise OAuthError(ErrorCode.INVALID_GRANT)
         scope = form.get("scope")
-        if scope is not None and set(scope.split()) != set(record.scopes):
+        if scope is not None and set(models.split_scope(scope)) != set(record.scopes):
             raise OAuthError(ErrorCode.INVALID_GRANT)
 
     async def _refresh_token(self, form: Mapping[str, str], client: ClientRecord) -> dict[str, object]:
@@ -352,7 +352,7 @@ class TokenEndpoint:
         scope = form.get("scope")
         if scope is None:
             return list(grant.scopes)
-        requested = scope.split()
+        requested = models.split_scope(scope)
         wanted = set(requested)
         if not wanted <= set(grant.scopes):
             raise OAuthError(ErrorCode.INVALID_SCOPE)
@@ -400,6 +400,7 @@ class TokenEndpoint:
             "iat": issued_at,
             "exp": issued_at + lifetime,
             "grant_id": grant.grant_id,
+            "sub_type": SubjectType.USER if grant.user_id is not None else SubjectType.CLIENT,
         }
         access_token = encode_jwt(claims, settings.loaded_key)
         if len(access_token) > MAX_ACCESS_TOKEN_BYTES:
@@ -466,18 +467,13 @@ def _basic_credentials(authorization: str) -> tuple[str, str]:
     return unquote_plus(client_id), unquote_plus(secret)
 
 
-def _scope_tokens(scope: str) -> list[str]:
-    """Split a scope value on single spaces, as RFC 6749 separates scope tokens, dropping empty tokens."""
-    return [token for token in scope.split(" ") if token]
-
-
 def _widened_scopes(configured: list[str], held: list[str], approved: list[str]) -> list[str]:
     """Union of held and approved scopes: configured scopes in declaration order, then the rest."""
     wanted = dict.fromkeys([*held, *approved])
     return [scope for scope in configured if scope in wanted] + [scope for scope in wanted if scope not in configured]
 
 
-_STRING_CLAIMS = ("iss", "sub", "aud", "client_id", "scope", "jti", "grant_id")
+_STRING_CLAIMS = ("iss", "sub", "aud", "client_id", "scope", "jti", "grant_id", "sub_type")
 _INTEGER_CLAIMS = ("iat", "exp")
 
 
@@ -520,14 +516,21 @@ async def decode_access_token(settings: ServerSettings, token: str, resource: st
     return claims
 
 
+def _has_claim_shape(decoded: Mapping[str, object]) -> bool:
+    """Whether the string claims are strings, `sub_type` names a known subject type, and the times are integers."""
+    return (
+        all(isinstance(decoded.get(name), str) for name in _STRING_CLAIMS)
+        and decoded["sub_type"] in {member.value for member in SubjectType}
+        and all(type(decoded.get(name)) is int for name in _INTEGER_CLAIMS)
+    )
+
+
 def _checked_claims(settings: ServerSettings, token: str, resource: str | None) -> AccessTokenClaims | None:
     """Return the signed claims when their shape, issuer, audience, and expiry are acceptable."""
     decoded = decode_jwt(token, settings.loaded_key)
     if decoded is None:
         return None
-    if not all(isinstance(decoded.get(name), str) for name in _STRING_CLAIMS):
-        return None
-    if not all(type(decoded.get(name)) is int for name in _INTEGER_CLAIMS):
+    if not _has_claim_shape(decoded):
         return None
     audience_ok = decoded["aud"] == resource if resource is not None else decoded["aud"] in settings.resources
     if decoded["iss"] != settings.issuer or not audience_ok:

@@ -177,6 +177,7 @@ class _Env:
             "iat": issued_at,
             "exp": issued_at + expires_in,
             "grant_id": grant.grant_id,
+            "sub_type": "user",
         }
         return encode_jwt(claims, self.server.settings.loaded_key)
 

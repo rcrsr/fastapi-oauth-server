@@ -63,6 +63,7 @@ _RESERVED_HOOK_NAMES = frozenset(
         "scope",
         "client_id",
         "grant_id",
+        "sub_type",
         "access_token",
         "token_type",
         "expires_in",
@@ -428,7 +429,7 @@ async def _validate_request(
     ):
         raise _RedirectableError(ErrorCode.INVALID_REQUEST)
     raw_scope = _first(params, "scope")
-    requested_scopes = raw_scope.split() if raw_scope else None
+    requested_scopes = models.split_scope(raw_scope) if raw_scope else None
     scopes = await _select_scopes(settings, requested_scopes or None, client)
     return PendingAuthorization(
         client_id=client.client_id,
@@ -462,7 +463,7 @@ async def _select_scopes(settings: ServerSettings, requested: list[str] | None, 
     configured = list(settings.scopes or {})
     unknown = [scope for scope in dict.fromkeys(requested or []) if scope not in configured]
     hook = settings.normalize_scope
-    ceiling = set(client.scope.split()) if client.scope is not None else None
+    ceiling = set(models.split_scope(client.scope)) if client.scope is not None else None
     if hook is not None and (requested is None or unknown):
         granted = _in_declared_order(configured, await call_scope_hook("normalize_scope", hook, requested, client))
     elif unknown:

@@ -6,12 +6,17 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from fastapi_oauth_server.constants import AuthMethod, GrantType
+from fastapi_oauth_server.constants import AuthMethod, GrantType, SubjectType
 
 EPHEMERAL_LIFETIME = timedelta(seconds=600)
 """Fixed lifetime of an authorization code and a pending authorization request."""
 
 _RecordT = TypeVar("_RecordT", bound=BaseModel)
+
+
+def split_scope(scope: str) -> list[str]:
+    """Split a scope value on single spaces, as RFC 6749 separates scope tokens, dropping empty tokens."""
+    return [token for token in scope.split(" ") if token]
 
 
 def utc_now() -> datetime:
@@ -98,7 +103,12 @@ class RefreshTokenRecord(BaseModel):
 
 
 class AccessTokenClaims(TypedDict):
-    """Claims of an issued access token; extra grant-hook claims ride along beside these keys."""
+    """Claims of an issued access token; extra grant-hook claims ride along beside these keys.
+
+    `sub_type` is `SubjectType.USER` when `sub` is a user id and `SubjectType.CLIENT` when the token
+    came from the client credentials grant and `sub` is the `client_id`. Check it before mapping
+    `sub` to a user.
+    """
 
     iss: str
     sub: str
@@ -109,6 +119,7 @@ class AccessTokenClaims(TypedDict):
     iat: int
     exp: int
     grant_id: str
+    sub_type: SubjectType
 
 
 class PendingAuthorization(BaseModel):

@@ -38,6 +38,7 @@ from fastapi_oauth_server import (
     LifetimeConfig,
     MetadataResponse,
     OAuthServer,
+    SubjectType,
     cimd,
     config,
     crypto,
@@ -106,7 +107,7 @@ def test_endpoint_values_match_wire_strings() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("enum_class", [GrantType, AuthMethod, ErrorCode, Endpoint])
+@pytest.mark.parametrize("enum_class", [GrantType, AuthMethod, ErrorCode, Endpoint, SubjectType])
 def test_constant_enums_are_str_enums_whose_members_equal_their_wire_strings(enum_class: type[StrEnum]) -> None:
     assert issubclass(enum_class, StrEnum)
     assert all(member == member.value and isinstance(member, str) for member in enum_class)
@@ -1133,7 +1134,7 @@ async def test_every_endpoint_member_is_observed_in_rate_limit_hook_arguments(
 
 @pytest.mark.unit
 def test_constant_classes_are_all_exported() -> None:
-    for name in ("GrantType", "ErrorCode", "AuthMethod", "Endpoint"):
+    for name in ("GrantType", "ErrorCode", "AuthMethod", "Endpoint", "SubjectType"):
         assert name in fastapi_oauth_server.__all__
         assert getattr(fastapi_oauth_server, name) is getattr(sys.modules["fastapi_oauth_server.constants"], name)
 

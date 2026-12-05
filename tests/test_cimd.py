@@ -1388,6 +1388,7 @@ async def test_verify_access_token_rejects_http_client_id_while_documents_are_en
             "iat": now,
             "exp": now + 3600,
             "grant_id": grant.grant_id,
+            "sub_type": "user",
         },
         document_server.settings.loaded_key,
     )

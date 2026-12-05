@@ -9,7 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from fastapi_oauth_server.constants import ErrorCode
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS
-from fastapi_oauth_server.models import AccessTokenClaims
+from fastapi_oauth_server.models import AccessTokenClaims, split_scope
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +90,7 @@ class BearerGuard:
                 detail=ERROR_DESCRIPTIONS[ErrorCode.INVALID_TOKEN],
                 headers=self._challenge(error=ErrorCode.INVALID_TOKEN),
             )
-        if not set(self._scopes) <= set(claims["scope"].split()):
+        if not set(self._scopes) <= set(split_scope(claims["scope"])):
             raise HTTPException(
                 403,
                 detail=ERROR_DESCRIPTIONS[ErrorCode.INSUFFICIENT_SCOPE],

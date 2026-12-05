@@ -73,7 +73,7 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 |-------|------------|
 | `authorization_code` | `code`, `redirect_uri` (when the request carried one), `code_verifier`, optional `resource` and `scope` |
 | `refresh_token` | `refresh_token`, optional `scope` (a subset of the grant) and `resource` |
-| `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id`. A sent `scope` outside the client's ceiling, or any sent `scope` when neither the client `scope` nor `scopes` is set, is `invalid_scope` |
+| `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id` and `sub_type` is `client`. A sent `scope` outside the client's ceiling, or any sent `scope` when neither the client `scope` nor `scopes` is set, is `invalid_scope` |
 
 A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up authorization of the same tuple. A client whose registered grant types lack `refresh_token` receives no `refresh_token` in the response.
 
@@ -91,7 +91,7 @@ Response:
 
 Members an `on_grant` hook returned also appear in this response body.
 
-Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their claims are `iss`, `sub`, `aud`, `client_id`, `scope` (one space-delimited string), `jti`, `iat`, `exp`, and `grant_id`, plus any claims an `on_grant` hook returned. The default lifetime is 1 hour. Refresh tokens last 30 days by default, rotate on every use, and a reused token revokes the grant. Rotation is not idempotent: if issuance fails after the presented token is marked used, a retry presents a used token and deletes the grant (fail closed). An authorization code lasts 10 minutes and works once; presenting a redeemed code again is `invalid_grant`, and when the same client presents it, also deletes the grant that code produced, so its tokens stop working. That revocation covers replays that start after the first redemption has finished; a second redemption racing the first is refused but revokes nothing. An access token over 8 KiB is never issued; the endpoint answers `server_error`.
+Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their claims are `iss`, `sub`, `aud`, `client_id`, `scope` (one space-delimited string), `jti`, `iat`, `exp`, `grant_id`, and `sub_type` (`user` when `sub` is a user id, `client` for a `client_credentials` token; verification refuses a token without one of these values), plus any claims an `on_grant` hook returned. The default lifetime is 1 hour. Refresh tokens last 30 days by default, rotate on every use, and a reused token revokes the grant. Rotation is not idempotent: if issuance fails after the presented token is marked used, a retry presents a used token and deletes the grant (fail closed). An authorization code lasts 10 minutes and works once; presenting a redeemed code again is `invalid_grant`, and when the same client presents it, also deletes the grant that code produced, so its tokens stop working. That revocation covers replays that start after the first redemption has finished; a second redemption racing the first is refused but revokes nothing. An access token over 8 KiB is never issued; the endpoint answers `server_error`.
 
 ### Revocation endpoint
 

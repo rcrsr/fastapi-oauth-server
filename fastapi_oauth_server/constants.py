@@ -17,6 +17,13 @@ class GrantType(StrEnum):
     CLIENT_CREDENTIALS = "client_credentials"
 
 
+class SubjectType(StrEnum):
+    """Kinds of subject an access token names in its `sub_type` claim."""
+
+    USER = "user"
+    CLIENT = "client"
+
+
 class AuthMethod(StrEnum):
     """Client authentication methods at the token endpoint."""
 

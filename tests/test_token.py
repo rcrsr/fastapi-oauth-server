@@ -23,7 +23,13 @@ from fastapi_oauth_server import (
 from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS
-from fastapi_oauth_server.models import AuthorizationCode, GrantRecord, RefreshTokenRecord, serialize_record
+from fastapi_oauth_server.models import (
+    AuthorizationCode,
+    GrantRecord,
+    RefreshTokenRecord,
+    serialize_record,
+    split_scope,
+)
 from fastapi_oauth_server.stores import code_key
 from tests.conftest import ServerKwargs, SpyGrantStore, machine_client
 
@@ -147,6 +153,7 @@ async def test_exchange_code_returns_access_and_refresh_tokens(
     assert claims is not None
     assert claims["iss"] == "https://auth.example.com"
     assert claims["sub"] == "u1"
+    assert claims["sub_type"] == "user"
     assert claims["aud"] == _RESOURCE
     assert claims["client_id"] == "c1"
     assert claims["scope"] == "read write"
@@ -1326,6 +1333,7 @@ async def test_client_credentials_issues_bearer_token_without_refresh_token(
     claims = await server.verify_access_token(body["access_token"], resource=_RESOURCE)
     assert claims is not None
     assert claims["sub"] == "m1"
+    assert claims["sub_type"] == "client"
     assert claims["client_id"] == "m1"
     assert grants.refresh_records == []
 
@@ -1929,3 +1937,39 @@ async def test_client_credentials_runs_the_rate_limit_hook_with_the_token_endpoi
     if not allow:
         _assert_error(response, 429, "temporarily_unavailable")
         _assert_nothing_issued(grants)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [
+        ("read write", ["read", "write"]),
+        ("read  write ", ["read", "write"]),
+        ("read\twrite", ["read\twrite"]),
+        ("read\nwrite", ["read\nwrite"]),
+        ("", []),
+    ],
+)
+def test_split_scope_separates_on_single_spaces_only(scope: str, expected: list[str]) -> None:
+    assert split_scope(scope) == expected
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refresh_treats_tab_separated_scope_as_one_unknown_token(
+    client: httpx2.AsyncClient, ephemeral: InMemoryEphemeralStore
+) -> None:
+    await _issue_code(ephemeral)
+    first = (await client.post(_TOKEN, data=_form())).json()
+
+    response = await client.post(
+        _TOKEN,
+        data={
+            "grant_type": "refresh_token",
+            "client_id": "c1",
+            "refresh_token": first["refresh_token"],
+            "scope": "read\twrite",
+        },
+    )
+
+    _assert_error(response, 400, "invalid_scope")

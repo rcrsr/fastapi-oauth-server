@@ -313,7 +313,7 @@ record = RefreshTokenRecord(
 
 ### `AccessTokenClaims`
 
-Claims of an issued access token; extra grant-hook claims ride along beside these keys.
+Claims of an issued access token; extra grant-hook claims ride along beside these keys. `sub_type` is `SubjectType.USER` for a user token and `SubjectType.CLIENT` for a client credentials token, whose `sub` is the `client_id`; check it before mapping `sub` to a user.
 
 ```python
 from fastapi_oauth_server import AccessTokenClaims
@@ -367,6 +367,17 @@ from fastapi_oauth_server import GrantType
 
 assert GrantType.REFRESH_TOKEN == "refresh_token"
 assert GrantType.CLIENT_CREDENTIALS == "client_credentials"
+```
+
+### `SubjectType`
+
+Kinds of subject an access token names in its `sub_type` claim.
+
+```python
+from fastapi_oauth_server import SubjectType
+
+assert SubjectType.USER == "user"
+assert SubjectType.CLIENT == "client"
 ```
 
 ## Package

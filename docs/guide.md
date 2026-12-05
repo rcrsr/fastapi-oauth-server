@@ -112,7 +112,7 @@ clients.add(worker, secret=os.environ["NIGHTLY_REPORT_SECRET"])
 - Any confidential `client_credentials` client may get a token for any configured resource, as authorize clients may. There is no per-client resource list: use separate servers, or check `aud` or the client id in the route when it matters.
 - A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all. A revoke that lands while a token request is being served makes that request fail with `invalid_grant` instead of returning a token that verification would reject.
 - The server lists `client_credentials` in `grant_types_supported` only when `ClientStore.grant_types_in_use()` includes it. `InMemoryClientStore` reports it automatically. An app store inherits an empty default, so it never advertises the grant; override `grant_types_in_use` to return the grant types of stored, enabled clients. The grant works either way. The server awaits `grant_types_in_use` on every metadata request, so keep it cheap or cache it in the app; if it raises, the metadata request fails with a 500 `server_error`.
-- Identity: a machine token has `sub` equal to its `client_id` and no user. An app that maps `sub` to a user must keep client ids disjoint from user ids, or check for this case.
+- Identity: a machine token has `sub` equal to its `client_id`, no user, and `sub_type` equal to `SubjectType.CLIENT`; a user token has `SubjectType.USER`. Check `claims["sub_type"]` in route code before mapping `sub` to a user, so a machine client is never taken for a user whose id equals the client id.
 
 ### Rolling back
 
@@ -120,7 +120,7 @@ Storing a machine client changes the client record: a record with `redirect_uris
 
 ## Protecting routes
 
-`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims`, or `None` for a missing or rejected token when `auto_error=False`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Machine clients](#machine-clients)).
+`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims` (whose `sub_type` tells a user token from a machine token), or `None` for a missing or rejected token when `auto_error=False`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Machine clients](#machine-clients)).
 
 ```python
 from typing import Annotated
@@ -243,7 +243,7 @@ async def approve_registration(client: ClientRecord) -> bool:
 
 ### on_grant
 
-`on_grant(user_id, client, scopes, resource)` runs when the user approves. It returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`) and of the token response members are reserved.
+`on_grant(user_id, client, scopes, resource)` runs when the user approves. It returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`, `sub_type`) and of the token response members are reserved.
 
 ```python
 async def on_grant(
