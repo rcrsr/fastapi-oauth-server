@@ -1,0 +1,363 @@
+# Reference
+
+Every public symbol of `fastapi_oauth_server`, with its summary and an example. Import each from the top-level package. For configuration guidance, see the [guide](guide.md).
+
+## Server
+
+### `OAuthServer`
+
+Embedded OAuth 2.1 authorization server; mount `router` on the application.
+
+```python
+from fastapi import FastAPI
+
+from fastapi_oauth_server import OAuthServer
+
+oauth = OAuthServer(
+    issuer="https://auth.example.com",
+    resources=["https://api.example.com/mcp"],
+    signing_key="a-secret-of-at-least-32-bytes-long!",
+    consent_url="https://app.example.com/consent",
+    current_user=current_user,
+)
+app = FastAPI()
+app.include_router(oauth.router)
+claims = await oauth.verify_access_token(token, resource="https://api.example.com/mcp")
+```
+
+## Configuration
+
+### `LifetimeConfig`
+
+Token and client lifetimes; validated when the server is constructed.
+
+```python
+from datetime import timedelta
+
+from fastapi_oauth_server import LifetimeConfig
+
+lifetimes = LifetimeConfig(access_token=timedelta(minutes=10), refresh_token_absolute=timedelta(days=90))
+```
+
+### `ClientMetadataConfig`
+
+Client ID Metadata Document settings; can only tighten the built-in limits.
+
+```python
+from datetime import timedelta
+
+from fastapi_oauth_server import ClientMetadataConfig
+
+client_metadata = ClientMetadataConfig(timeout=timedelta(seconds=3), max_bytes=2048)
+```
+
+### `MetadataResponse`
+
+Response a metadata fetcher returns for a client metadata document.
+
+```python
+from fastapi_oauth_server import MetadataResponse
+
+response = MetadataResponse(
+    status_code=200, body=b'{"client_id": "https://client.example.com/id"}', cache_control="max-age=300"
+)
+```
+
+### `MetadataFetcher`
+
+Async function fetching a client metadata document: document URL and vetted address in, response out.
+
+```python
+from fastapi_oauth_server import ClientMetadataConfig, MetadataResponse
+
+
+async def fetch(url: str, address: str) -> MetadataResponse:
+    return await my_pinned_fetch(url, address)
+
+
+client_metadata = ClientMetadataConfig(fetch=fetch)
+```
+
+## Hooks
+
+### `NormalizeScopeHook`
+
+Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out.
+
+```python
+from collections.abc import Sequence
+
+from fastapi_oauth_server import ClientRecord
+
+
+async def normalize_scope(requested: Sequence[str] | None, client: ClientRecord) -> Sequence[str]:
+    return ["read"] if requested is None or "claudeai" in requested else list(requested)
+```
+
+### `ApproveRegistrationHook`
+
+Async hook deciding a dynamic registration: the would-be client in, True to accept out.
+
+```python
+from fastapi_oauth_server import ClientRecord
+
+
+async def approve_registration(client: ClientRecord) -> bool:
+    return client.client_name is not None
+```
+
+### `OnGrantHook`
+
+Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
+
+```python
+from collections.abc import Sequence
+
+from fastapi_oauth_server import ClientRecord
+
+
+async def on_grant(
+    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str
+) -> dict[str, object] | None:
+    return {"org_id": "org-1"}
+```
+
+### `RateLimitHook`
+
+Async hook run first on every endpoint: the request and endpoint in, False to refuse with a 429.
+
+```python
+from fastapi import Request
+
+from fastapi_oauth_server import Endpoint
+
+
+async def rate_limit(request: Request, endpoint: Endpoint) -> bool:
+    return endpoint is not Endpoint.TOKEN or await limiter.allow(request)
+```
+
+## Stores
+
+### `ClientStore`
+
+Persistence of clients and the hashes of their secrets.
+
+```python
+from fastapi_oauth_server import ClientRecord, ClientStore
+
+
+class SqlClientStore(ClientStore):
+    async def get_client(self, client_id: str) -> ClientRecord | None: ...
+
+    async def create_client(self, client: ClientRecord, secret: str | None) -> None: ...
+
+    async def verify_client_secret(self, client_id: str, secret: str) -> bool: ...
+
+    async def mark_client_claimed(self, client_id: str) -> None: ...
+
+    async def delete_client(self, client_id: str) -> None: ...
+```
+
+### `GrantStore`
+
+Persistence of grants and their refresh tokens.
+
+```python
+from datetime import datetime
+
+from fastapi_oauth_server import GrantRecord, GrantStore, RefreshTokenRecord
+
+
+class SqlGrantStore(GrantStore):
+    async def get_grant(self, grant_id: str) -> GrantRecord | None: ...
+
+    async def find_grant(self, user_id: str | None, client_id: str, resource: str) -> GrantRecord | None: ...
+
+    async def upsert_grant(
+        self, user_id: str | None, client_id: str, resource: str, scopes: list[str], extra_claims: dict[str, object]
+    ) -> GrantRecord: ...
+
+    async def delete_grant(self, grant_id: str) -> None: ...
+
+    async def add_refresh_token(self, record: RefreshTokenRecord) -> None: ...
+
+    async def get_refresh_token(self, token_hash: str) -> RefreshTokenRecord | None: ...
+
+    async def mark_refresh_token_used(self, token_hash: str, used_at: datetime) -> bool: ...
+```
+
+### `EphemeralStore`
+
+Short-lived string values keyed by string, such as pending requests and codes.
+
+```python
+from datetime import timedelta
+
+from fastapi_oauth_server import EphemeralStore
+
+
+class DictEphemeralStore(EphemeralStore):
+    async def set(self, key: str, value: str, ttl: timedelta) -> None: ...
+
+    async def get(self, key: str) -> str | None: ...
+
+    async def get_and_delete(self, key: str) -> str | None: ...
+
+    async def set_if_absent(self, key: str, value: str, ttl: timedelta) -> bool: ...
+```
+
+### `InMemoryClientStore`
+
+Process-local client store; secrets are kept only as SHA-256 hashes.
+
+```python
+from fastapi_oauth_server import ClientRecord, InMemoryClientStore
+
+clients = InMemoryClientStore()
+clients.add(ClientRecord(client_id="my-client", redirect_uris=["https://client.example.com/callback"]))
+```
+
+### `InMemoryGrantStore`
+
+Process-local grant and refresh-token store.
+
+```python
+from fastapi_oauth_server import InMemoryGrantStore
+
+grants = InMemoryGrantStore()
+grant = await grants.upsert_grant("user-1", "my-client", "https://api.example.com/mcp", ["read"], {})
+```
+
+### `InMemoryEphemeralStore`
+
+Process-local ephemeral store; expiry uses the models UTC clock.
+
+```python
+from datetime import timedelta
+
+from fastapi_oauth_server import InMemoryEphemeralStore
+
+ephemeral = InMemoryEphemeralStore()
+await ephemeral.set("key", "value", timedelta(seconds=60))
+value = await ephemeral.get_and_delete("key")
+```
+
+### `RedisEphemeralStore`
+
+Ephemeral store on Redis; `get_and_delete` uses `GETDEL` (Redis server 6.2 or later).
+
+```python
+from fastapi_oauth_server import RedisEphemeralStore
+
+ephemeral_store = RedisEphemeralStore("redis://localhost:6379/0", key_prefix="oauth:")
+```
+
+## Records
+
+### `ClientRecord`
+
+A registered OAuth client. The client store owns secrets; the record holds none.
+
+```python
+from fastapi_oauth_server import AuthMethod, ClientRecord
+
+client = ClientRecord(
+    client_id="my-client",
+    redirect_uris=["https://client.example.com/callback"],
+    token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_POST,
+)
+```
+
+### `GrantRecord`
+
+The single grant for a (user, client, resource) tuple.
+
+```python
+grant = await grant_store.find_grant("user-1", "my-client", "https://api.example.com/mcp")
+if grant is not None:
+    print(grant.grant_id, grant.scopes)
+```
+
+### `RefreshTokenRecord`
+
+One issued refresh token; tokens of one authorization share a family.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from fastapi_oauth_server import RefreshTokenRecord
+
+record = RefreshTokenRecord(
+    token_hash="sha256-of-the-token",
+    grant_id="grant-1",
+    family_id="family-1",
+    expires_at=datetime.now(UTC) + timedelta(days=30),
+)
+```
+
+### `AccessTokenClaims`
+
+Claims of an issued access token; extra grant-hook claims ride along beside these keys.
+
+```python
+from fastapi_oauth_server import AccessTokenClaims
+
+
+async def granted_scopes(oauth, token: str) -> list[str]:
+    claims: AccessTokenClaims | None = await oauth.verify_access_token(token, resource="https://api.example.com/mcp")
+    return claims["scope"].split() if claims is not None else []
+```
+
+## Constants
+
+### `AuthMethod`
+
+Client authentication methods at the token endpoint.
+
+```python
+from fastapi_oauth_server import AuthMethod
+
+assert AuthMethod.CLIENT_SECRET_POST == "client_secret_post"
+```
+
+### `ErrorCode`
+
+OAuth error codes emitted in error responses.
+
+```python
+from fastapi_oauth_server import ErrorCode
+
+assert ErrorCode.INVALID_GRANT == "invalid_grant"
+```
+
+### `Endpoint`
+
+Names of the endpoints the server mounts.
+
+```python
+from fastapi_oauth_server import Endpoint
+
+assert Endpoint.TOKEN == "token"
+```
+
+### `GrantType`
+
+OAuth grant types the server supports.
+
+```python
+from fastapi_oauth_server import GrantType
+
+assert GrantType.REFRESH_TOKEN == "refresh_token"
+```
+
+## Package
+
+### `__version__`
+
+The installed package version string.
+
+```python
+import fastapi_oauth_server
+
+print(fastapi_oauth_server.__version__)
+```

@@ -1,0 +1,210 @@
+"""OAuth error type with fixed descriptions, a JSON body builder, an HTML error page, and the hook wrapper."""
+
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from html import escape
+from types import MappingProxyType
+from typing import ParamSpec, TypeVar
+
+from fastapi import Request
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from fastapi_oauth_server.constants import ErrorCode
+
+logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+_P = ParamSpec("_P")
+
+ERROR_DESCRIPTIONS: Mapping[ErrorCode, str] = MappingProxyType(
+    {
+        ErrorCode.INVALID_REQUEST: "The request is missing a parameter or is malformed.",
+        ErrorCode.INVALID_CLIENT: "Client authentication failed or the client is unknown.",
+        ErrorCode.INVALID_GRANT: "The grant is invalid, expired, or revoked.",
+        ErrorCode.UNAUTHORIZED_CLIENT: "The client is not authorized to use this grant type.",
+        ErrorCode.UNSUPPORTED_GRANT_TYPE: "The grant type is not supported.",
+        ErrorCode.INVALID_SCOPE: "The requested scope is invalid or not allowed.",
+        ErrorCode.ACCESS_DENIED: "The resource owner denied the request.",
+        ErrorCode.UNSUPPORTED_RESPONSE_TYPE: "The response type is not supported.",
+        ErrorCode.SERVER_ERROR: "The server encountered an unexpected error.",
+        ErrorCode.TEMPORARILY_UNAVAILABLE: "The server is temporarily unable to handle the request.",
+        ErrorCode.INVALID_TARGET: "The requested resource is invalid or not allowed.",
+        ErrorCode.INVALID_REDIRECT_URI: "The redirect URI is invalid or not registered.",
+        ErrorCode.INVALID_CLIENT_METADATA: "The client metadata is invalid.",
+        ErrorCode.LOGIN_REQUIRED: "The resource owner must sign in first.",
+    }
+)
+
+_MAX_BODY_BYTES = 16 * 1024
+_NO_STORE = "no-store"
+_ERROR_PAGE_CSP = "default-src 'none'"
+
+
+class OAuthError(Exception):
+    """An OAuth protocol error carrying its code, HTTP status, and optional headers.
+
+    The client-visible description is always the fixed text for the code;
+    no request value or exception text is carried.
+    """
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        status_code: int = 400,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Create the error.
+
+        Args:
+            code: The OAuth error code.
+            status_code: The HTTP status to respond with.
+            headers: Extra response headers, such as `WWW-Authenticate`.
+        """
+        super().__init__(code.value)
+        self.code = code
+        self.status_code = status_code
+        self.headers: dict[str, str] = dict(headers) if headers else {}
+
+
+def error_body(code: ErrorCode) -> dict[str, str]:
+    """Build the JSON error body for a code.
+
+    Args:
+        code: The OAuth error code.
+
+    Returns:
+        A dict with exactly `error` and `error_description`.
+    """
+    return {"error": code.value, "error_description": ERROR_DESCRIPTIONS[code]}
+
+
+def error_response(error: OAuthError) -> JSONResponse:
+    """Build the JSON error response for an OAuth error.
+
+    Args:
+        error: The error to render.
+
+    Returns:
+        A `no-store` JSON response with the error's status and headers.
+    """
+    headers = {name: value for name, value in error.headers.items() if name.lower() != "cache-control"}
+    headers["Cache-Control"] = _NO_STORE
+    return JSONResponse(error_body(error.code), status_code=error.status_code, headers=headers)
+
+
+def error_page(code: ErrorCode, status_code: int = 400) -> HTMLResponse:
+    """Build the fixed HTML error page for a code.
+
+    The page takes no request value, so nothing can be reflected.
+
+    Args:
+        code: The OAuth error code.
+        status_code: The HTTP status to respond with.
+
+    Returns:
+        A `no-store` HTML response with a `default-src 'none'` policy.
+    """
+    description = escape(ERROR_DESCRIPTIONS[code])
+    html = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        "<title>Authorization error</title></head><body>"
+        f"<h1>Authorization error</h1><p><code>{code.value}</code></p>"
+        f"<p>{description}</p></body></html>"
+    )
+    return HTMLResponse(
+        html,
+        status_code=status_code,
+        headers={"Cache-Control": _NO_STORE, "Content-Security-Policy": _ERROR_PAGE_CSP},
+    )
+
+
+async def call_hook(name: str, hook: Callable[_P, Awaitable[_T]], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Call and await an application hook, turning any failure into a `server_error`.
+
+    The hook name and the exception are logged server-side; nothing from the failure reaches
+    the client.
+
+    Args:
+        name: The hook's argument name, used in the log record.
+        hook: The hook to call, for example `on_grant`. It is called inside the guarded block, so a
+            failure at call time is attributed to the hook as well.
+        *args: Positional arguments passed to the hook.
+        **kwargs: Keyword arguments passed to the hook.
+
+    Returns:
+        Whatever the hook returns.
+
+    Raises:
+        OAuthError: `server_error` with status 500 when the hook raises.
+    """
+    try:
+        return await hook(*args, **kwargs)
+    except Exception as e:
+        logger.exception("Hook %s raised an unexpected exception", name)
+        raise OAuthError(ErrorCode.SERVER_ERROR, 500) from e
+
+
+def require_json_content_type(request: Request, code: ErrorCode) -> None:
+    """Refuse a request whose media type is not `application/json`.
+
+    A cross-site HTML form can only send form, multipart, or plain-text bodies without a CORS
+    preflight, so requiring JSON closes that route to the JSON-bodied endpoints.
+
+    Args:
+        request: The request to check.
+        code: The error code raised when the media type is not JSON.
+
+    Raises:
+        OAuthError: `code` when the `Content-Type` media type is absent or not `application/json`.
+    """
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise OAuthError(code)
+
+
+async def call_bool_hook(name: str, hook: Callable[_P, Awaitable[bool]], *args: _P.args, **kwargs: _P.kwargs) -> bool:
+    """Call a hook that must return a bool, turning a failure or any other result into a `server_error`.
+
+    Args:
+        name: The hook's argument name, used in the log record.
+        hook: The hook to call, for example `rate_limit`.
+        *args: Positional arguments passed to the hook.
+        **kwargs: Keyword arguments passed to the hook.
+
+    Returns:
+        The hook's bool result.
+
+    Raises:
+        OAuthError: `server_error` with status 500 when the hook raises or returns a non-bool.
+    """
+    result = await call_hook(name, hook, *args, **kwargs)
+    if not isinstance(result, bool):
+        logger.error("Hook %s returned something other than a bool", name)
+        raise OAuthError(ErrorCode.SERVER_ERROR, 500)
+    return result
+
+
+async def read_bounded_body(request: Request, code: ErrorCode) -> bytes:
+    """Read the request body, refusing it as soon as it exceeds the size bound.
+
+    Args:
+        request: The request whose body is read.
+        code: The error code raised when the body is too large.
+
+    Returns:
+        The complete body.
+
+    Raises:
+        OAuthError: `code` when the declared or streamed size exceeds the bound.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isascii() and declared.isdigit():
+        # Refuse an overlong digit string before int(), which raises past 4300 digits.
+        if len(declared) > len(str(_MAX_BODY_BYTES)) or int(declared) > _MAX_BODY_BYTES:
+            raise OAuthError(code)
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _MAX_BODY_BYTES:
+            raise OAuthError(code)
+    return bytes(body)

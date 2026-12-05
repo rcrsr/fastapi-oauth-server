@@ -33,12 +33,19 @@ Documentation = "https://github.com/rcrsr/fastapi-oauth-server/blob/main/docs/RE
 Changelog = "https://github.com/rcrsr/fastapi-oauth-server/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
+redis = ["redis>=5.0.0"]
+cimd = ["httpx>=0.28.0"]
+rs256 = ["cryptography>=44.0.0"]
 dev = [
     "build==1.6.1",
+    "cryptography==51.0.1",
+    "fakeredis==2.41.0",
+    "httpx==0.29.0",
     "httpx2==2.17.0",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
+    "redis==8.2.0",
     "ruff==0.17.6",
     "tach==0.35.3",
     "twine==7.0.0",
@@ -52,6 +59,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
@@ -66,10 +74,12 @@ addopts = """
     --cov-report=xml:coverage/coverage.xml
     --cov-fail-under=80
     --junitxml=reports/junit.xml
+    -m "not perf"
 """
 markers = [
     "unit: Unit tests",
     "integration: Integration tests",
+    "perf: Wall-clock latency gates, excluded by default; run with `pytest -m perf`",
 ]
 
 [tool.ruff]

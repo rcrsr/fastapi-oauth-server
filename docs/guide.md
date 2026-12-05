@@ -1,0 +1,229 @@
+# Guide
+
+Configure, deploy, and operate the embedded authorization server. For a first run, see the [quickstart](quickstart.md). For endpoint wire formats, see the [protocol](protocol.md) page.
+
+## Configuration
+
+`OAuthServer` takes keyword-only arguments. Invalid configuration raises `ValueError` at construction, and the message names the argument.
+
+| Argument | Required | Default | Meaning |
+|----------|----------|---------|---------|
+| `issuer` | yes | | Issuer URL. HTTPS, or HTTP on `localhost`, `127.0.0.1`, or `[::1]`; no query, fragment, or trailing slash. |
+| `resources` | yes | | Non-empty list of resource URLs tokens may be issued for, without duplicates. |
+| `signing_key` | yes | | HS256 secret of at least 32 bytes, or an RSA private key or PEM of at least 2048 bits (needs the `rs256` extra). |
+| `consent_url` | yes | | URL of your consent page. It may carry a query; the server appends `request_id`. |
+| `current_user` | yes | | FastAPI dependency returning the user id or `None`; `def` or `async def`. |
+| `scopes` | no | `None` | Mapping of scope name to description shown on the consent page. |
+| `client_store` | no | in-memory | A `ClientStore`. |
+| `grant_store` | no | in-memory | A `GrantStore`. |
+| `ephemeral_store` | no | in-memory | An `EphemeralStore`, such as `RedisEphemeralStore`. |
+| `dynamic_registration` | no | `True` | Serve the registration endpoint. |
+| `client_metadata` | no | `None` | A `ClientMetadataConfig` turns on client metadata documents. |
+| `lifetimes` | no | `LifetimeConfig()` | Token and client lifetimes. |
+| `normalize_scope` | no | `None` | Async hook that decides scopes. |
+| `approve_registration` | no | `None` | Async hook that accepts or refuses a dynamic registration. |
+| `on_grant` | no | `None` | Async hook that adds claims when the user approves. |
+| `rate_limit` | no | `None` | Async hook called first on every endpoint. |
+| `extra_metadata_paths` | no | `()` | Further paths that serve the metadata document. |
+
+When any store is left at its default, the server logs one warning per process: in-memory stores lose clients and grants on restart, and they do not share state between processes. The in-memory stores are for development and single-process use. Use app stores for production, and `RedisEphemeralStore` when more than one process serves requests.
+
+Every published URL derives from `issuer`; the server never reads `Host` or `X-Forwarded-*` headers. Mounting the router with a prefix is unsupported, because the metadata would then name URLs that do not exist.
+
+### Lifetimes
+
+`LifetimeConfig` holds the lifetimes. Every field must be greater than zero.
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `access_token` | 1 hour | Access token lifetime, at least 1 second; `expires_in` reports it in seconds. |
+| `refresh_token` | 30 days | Sliding refresh token lifetime. |
+| `refresh_token_absolute` | `None` | Optional cap on a refresh chain; at least `refresh_token` when set. |
+| `unclaimed_client` | 24 hours | How long a dynamically registered client may stay without a successful code exchange. |
+
+```python
+from datetime import timedelta
+
+from fastapi_oauth_server import LifetimeConfig
+
+lifetimes = LifetimeConfig(access_token=timedelta(minutes=10))  # expires_in is 600
+```
+
+### Scopes
+
+Without a `normalize_scope` hook, an omitted `scope` requests every configured scope, limited to the client's ceiling, and the user narrows the set on the consent page. Any unknown value fails with `invalid_scope`. The server logs a warning once per process for each unknown value, naming the value and the `normalize_scope` hook.
+
+With a hook, the hook decides whenever `scope` is omitted or carries an unknown value, and its result is authoritative.
+
+### Extras
+
+The required dependencies are `fastapi` and `pydantic`. Everything else sits behind an extra. The package has no release yet, so install from the repository until the first release; the commands below show the names the extras will have on PyPI.
+
+| Extra | Install | Enables |
+|-------|---------|---------|
+| `redis` | `pip install fastapi-oauth-server[redis]` | `RedisEphemeralStore` |
+| `cimd` | `pip install fastapi-oauth-server[cimd]` | The built-in fetcher for client metadata documents |
+| `rs256` | `pip install fastapi-oauth-server[rs256]` | RSA signing keys and the JWKS endpoint |
+
+## Modes and registration paths
+
+| Path | Kind | How it works | Notes |
+|------|------|--------------|-------|
+| Same-origin | Mode | The resource server runs in the same process and calls `oauth.verify_access_token`. | The call reads the grant and client from the stores every time, so revocation takes effect at once. |
+| Separate-service | Mode | The resource server verifies the token signature itself, with the shared HS256 secret or the RS256 JWKS. | Revocation latency equals the access-token lifetime: the service cannot see the grant store, so a revoked token stays valid until it expires. Shorten `access_token` to shorten the window. |
+| Pre-registered | Registration | Your app adds a client to the client store before any request. | The client is claimed and never expires. Use `InMemoryClientStore.add`, or create the record in your own store. |
+| Dynamic | Registration | A client posts to the registration endpoint. | On by default. The client starts unclaimed and expires after `unclaimed_client` unless it completes a code exchange. |
+| Client metadata documents | Registration | The client identifier is an HTTPS URL that serves a JSON document. | Off by default; pass `client_metadata=ClientMetadataConfig()`. Clients are public, with authentication method `none`. |
+
+For a separate service, prefer an RSA key: the service verifies tokens against `{issuer}/oauth/jwks.json` and holds no secret.
+
+## Stores
+
+The library persists three kinds of state through store contracts, plus short-lived values.
+
+| Table | Contract | Holds | Atomic operations |
+|-------|----------|-------|-------------------|
+| `clients` | `ClientStore` | One row per `ClientRecord`, plus the hash of its secret | `create_client` stores the record and the secret hash together; `mark_client_claimed` and `delete_client` are idempotent. |
+| `grants` | `GrantStore` | One row per user, client, and resource | `upsert_grant` creates or updates the grant for the tuple atomically and keeps its id, but the library computes the widened scopes from a prior `find_grant`, so two concurrent widenings of one tuple are last-writer-wins on scopes, and an approval that adds nothing skips the call; `delete_grant` removes the grant and all its refresh tokens in one step. |
+| `refresh_tokens` | `GrantStore` | One row per issued refresh token, keyed by its hash | `mark_refresh_token_used` is a compare-and-set that returns True for exactly one caller. |
+
+The library stores only hashes of refresh tokens and client secrets. Never persist a plaintext secret.
+
+A grant is the single record for one user, client, and resource. Each completed authorization adds a refresh-token family to it. Presenting an already used refresh token from any family deletes the grant and all its refresh tokens. A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up of the same tuple. A replayed authorization code deletes the grant it produced when the same client presents it; a different client's replay leaves the grant alone: the library keeps a short-lived record of the grant id under the code's hash for the rest of the code's lifetime. Revocation deletes the grant. Access tokens carry a `grant_id` claim, and verification fails once the grant is gone. Token verification never fetches a client metadata document: it accepts a stored, enabled client, or an HTTPS document URL client id while client metadata documents are enabled. The revoke endpoint authenticates the client first, so it may fetch the document of a URL-form client id. Turning documents off is therefore the cut-off for the tokens of document clients. Withdrawing a document does not revoke tokens issued before they expire. Deleting an app-stored client whose id is a document URL does not invalidate its tokens while documents are on.
+
+`EphemeralStore` holds pending requests, authorization codes, short-lived records of redeemed codes (code hash to grant id, kept for the rest of the code's lifetime), and cached client metadata documents under a time-to-live. `get_and_delete` must return a value to exactly one concurrent caller, and `set_if_absent(key, value, ttl)` must store only when the key is absent, returning `True` to exactly one concurrent caller and never overwriting; a pending request's user binding relies on it. An expired key counts as absent, and `ttl` must be positive: a shorter or non-positive `ttl` is raised to one second. Values must not be evicted before their TTL, because a pending request and its user binding live under separate keys, and an independently evicted binding lets another signed-in holder of the request reference bind it; for Redis, use `maxmemory-policy noeviction`. With several processes, use `RedisEphemeralStore` (Redis 6.2 or later, for `GETDEL`; `set_if_absent` uses `SET NX EX`).
+
+### Sweeping unclaimed clients
+
+A dynamically registered client is created with `claimed=False` and becomes claimed at its first successful code exchange. When the server looks up an unclaimed client older than `LifetimeConfig.unclaimed_client`, it calls `ClientStore.delete_client` and treats the client as unknown. The in-memory store sweeps expired unclaimed clients at most once a minute, on a later `create_client`; its `create_client` refuses an existing `client_id`, while `add` replaces one.
+
+An app store that never sees that lookup should sweep periodically. A row is eligible when both conditions hold:
+
+```sql
+DELETE FROM clients
+WHERE claimed = false
+  AND created_at < now() - interval '24 hours';  -- LifetimeConfig.unclaimed_client
+```
+
+Delete the stored secret hash with the row.
+
+## Hooks
+
+Hooks are `async def` callables. A hook that raises produces `server_error` to the client; the exception is logged server-side only.
+
+### normalize_scope
+
+`normalize_scope(requested, client)` receives the requested scopes (or `None` when omitted) and the client record, and returns the scopes to request. Claude sends `scope=claudeai`, which the default behavior refuses with `invalid_scope`. Map it to your own scopes:
+
+```python
+from collections.abc import Sequence
+
+from fastapi_oauth_server import ClientRecord, OAuthServer
+
+SCOPES = {"read": "Read your data", "write": "Change your data"}
+
+
+async def normalize_scope(requested: Sequence[str] | None, client: ClientRecord) -> Sequence[str]:
+    if requested is None or "claudeai" in requested:
+        return ["read", "write"]
+    return [scope for scope in requested if scope in SCOPES]
+
+
+oauth = OAuthServer(
+    issuer="https://auth.example.com",
+    resources=["https://api.example.com/mcp"],
+    signing_key="a-secret-of-at-least-32-bytes-long!",
+    consent_url="https://app.example.com/consent",
+    current_user=current_user,
+    scopes=SCOPES,
+    normalize_scope=normalize_scope,
+)
+```
+
+The hook result is limited only by the client's scope ceiling.
+
+### approve_registration
+
+`approve_registration(client)` receives the would-be client and returns True to accept. A False result is refused with `invalid_client_metadata`. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500.
+
+```python
+async def approve_registration(client: ClientRecord) -> bool:
+    return all(uri.startswith("https://") for uri in client.redirect_uris)
+```
+
+### on_grant
+
+`on_grant(user_id, client, scopes, resource)` runs when the user approves. It returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`) and of the token response members are reserved.
+
+```python
+async def on_grant(
+    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str
+) -> dict[str, object] | None:
+    organization = await load_organization(user_id)
+    return {"org_id": organization.id, "org_name": organization.name}
+```
+
+### rate_limit
+
+`rate_limit(request, endpoint)` runs first on every endpoint, before `current_user`. Return True to allow and False to refuse the request with `temporarily_unavailable` and status 429. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500. `endpoint` is an `Endpoint` member.
+
+When client metadata documents are on, each document client id that is not cached costs one outbound fetch on `/authorize`, `/token`, `/revoke`, and the consent details and decision routes (`Endpoint.CONSENT`), and the server bounds fetch concurrency (8 at once per event loop, which is one per uvicorn worker process) but not rate; `rate_limit` remains the rate control. Return False for `Endpoint.AUTHORIZE`, `Endpoint.TOKEN`, `Endpoint.REVOKE`, and `Endpoint.CONSENT` to bound it.
+
+Set `rate_limit` for public deployments: an unauthenticated `/authorize` stores a pending record per request, and an open `/register` stores a client per request.
+
+```python
+from fastapi import Request
+
+from fastapi_oauth_server import Endpoint
+
+
+async def rate_limit(request: Request, endpoint: Endpoint) -> bool:
+    return await limiter.allow(request.client.host if request.client else "unknown", endpoint.value)
+```
+
+## Router wiring
+
+Mount one router with no prefix:
+
+```python
+app.include_router(oauth.router)
+```
+
+The router serves the metadata document at the root well-known paths (plus any `extra_metadata_paths`), and every endpoint under `{issuer path}/oauth/`.
+
+The library guarantees that the `scope` claim of an access token is one space-delimited string. A resource server that receives the verified claims as an `auth_context` mapping reads the granted scopes like this:
+
+```python
+granted = auth_context["scope"].split()
+```
+
+The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and a verification callable such as `lambda token: oauth.verify_access_token(token, resource=RESOURCE)`.
+
+### Responses the framework owns
+
+Starlette builds some responses itself, so the package's invariants do not cover them: a wrong method such as `GET /oauth/token` returns Starlette's 405 with a `{"detail": ...}` body rather than `error` and `error_description`, and a request with a trailing slash such as `/oauth/authorize/` gets Starlette's 307 redirect whose `Location` is built from the `Host` header. Create the application with `FastAPI(redirect_slashes=False)` so the redirect is never sent and the path answers 404.
+
+## Consent page
+
+The authorize endpoint validates the request, stores it as a pending request, and redirects the browser to `consent_url` with `request_id` added. Your page then calls two endpoints with the user's session:
+
+1. `GET {issuer}/oauth/authorize/requests/{request_id}` returns the client name, logo, redirect host, resource, and the requested scopes with their descriptions. The first call binds the request to the signed-in user.
+2. `POST {issuer}/oauth/authorize/decision` with a JSON body `{"request_id": "...", "approved": true, "scopes": ["read"]}` returns `{"redirect_url": "..."}`. Navigate the browser to it.
+
+A pending request lives for 10 minutes and one decision consumes it.
+
+### CSRF
+
+The decision endpoint authenticates with your `current_user` dependency, usually a session cookie, so a cross-site page could try to post to it. The request id is unguessable and bound to the user at the first details call, but defend the session as well: use `SameSite=Lax` or `SameSite=Strict` cookies, and check an `Origin` header or a CSRF token in `current_user` or in middleware for the decision route. The decision and registration endpoints also refuse any request whose `Content-Type` is not `application/json`, which blocks cross-site forms, but that is not a CSRF defense on its own.
+
+### CORS
+
+The library adds no CORS headers. Serve your consent page from the same origin as the issuer when you can. If the page lives on another origin, add `CORSMiddleware` with that exact origin and `allow_credentials=True`, limited to the details and decision paths; never combine a wildcard origin with credentials. Browser-based MCP clients also need CORS on the metadata, registration, and token endpoints.
+
+## Migrating a hand-rolled server
+
+1. Map each hand-written endpoint to the library: metadata, registration, authorize, token, and revocation are served by the router; token verification becomes `oauth.verify_access_token`.
+2. Load existing clients into your `ClientStore`, or use `InMemoryClientStore.add` for a fixed set. Mark them `claimed=True`. Clients that hold a secret keep their method (`client_secret_post` or `client_secret_basic`) and store the secret as a hash. A client may present its secret by either method, Basic or request body, whichever it registered.
+3. Do not carry tokens over. The library accepts no legacy token format. Force re-authorization: when a client presents a token that fails verification, the resource server answers 401 and MCP clients restart the authorization flow.
+4. Move per-user claims into an `on_grant` hook so access tokens carry them.
+5. Remove the old routes, and keep one `include_router(oauth.router)` line.

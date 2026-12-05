@@ -2,11 +2,9 @@
 
 Index of the `fastapi-oauth-server` documentation, grouped by task. Each topic gets one page.
 
-No page exists yet. The library is pre-alpha and has no public API.
-
 | Task | Page |
 |------|------|
-| Planned: get a server running | `quickstart.md` |
-| Planned: configure and operate the server | `guide.md` |
-| Planned: look up endpoints and wire formats | `protocol.md` |
-| Planned: look up public symbols | `reference.md` |
+| Get a server running | [quickstart.md](quickstart.md) |
+| Configure and operate the server | [guide.md](guide.md) |
+| Look up endpoints and wire formats | [protocol.md](protocol.md) |
+| Look up public symbols | [reference.md](reference.md) |
