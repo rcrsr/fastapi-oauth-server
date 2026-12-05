@@ -31,8 +31,7 @@ Keep `fastapi_oauth_server/` flat: no sub-packages, no `utils`/`helpers` modules
 - Never return internal exception text to clients; return the RFC error code with a fixed description and log the text server-side.
 - The issuer and endpoint URLs come from configuration, never from `Host` or `X-Forwarded-*` headers.
 - Never log tokens, client secrets, authorization codes, or PKCE verifiers.
-- Do not import `fastapi_mcp_router`, and do not modify the sibling repositories from this project.
-- Required dependencies stay at `fastapi` and `pydantic`; anything else goes behind an extra.
+- Do not import `fastapi_mcp_router` or modify sibling repositories. See `conduct/policies/policy-domain-lib.md` §LIB.5.
 - Binding architecture decisions: run `conduct.mjs adr list --level manifest --binding`.
 - Type aliases are `PascalCase`; wire identifiers consumers pass are `StrEnum` classes in `constants.py`. See `conduct/policies/policy-artifact-python.md` §PY.1.1.
 - Import local modules as `from fastapi_oauth_server.x import Y`, never relative. See `conduct/policies/policy-artifact-python.md` §PY.2.1.
@@ -40,7 +39,7 @@ Keep `fastapi_oauth_server/` flat: no sub-packages, no `utils`/`helpers` modules
 - Re-raise `OAuthError` bare before any `except Exception`, and chain wrapped errors with `from e`. See `conduct/policies/policy-artifact-python.md` §PY.5.2.
 - Log with lazy `%s` arguments, never f-strings. See `conduct/policies/policy-artifact-python.md` §PY.9.
 - New public-function parameters are keyword-only with a default; changing a token, claim, or store record shape is breaking. See `conduct/policies/policy-product-fastapi-oauth-server.md` §FOAS.3.2.
-- Before 1.0, breaking changes are acceptable and never a reason to decline or defer a fix: make the change, add no compatibility shim or client migration accommodation, and mark it BREAKING in `CHANGELOG.md`. See `conduct/policies/policy-product-fastapi-oauth-server.md` §FOAS.3.1.
+- Before 1.0, make breaking changes without shims, never defer a fix over one, and mark them BREAKING in `CHANGELOG.md`. See `conduct/policies/policy-product-fastapi-oauth-server.md` §FOAS.3.1.
 
 ## Testing
 
