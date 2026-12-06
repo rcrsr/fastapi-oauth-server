@@ -1,7 +1,7 @@
 """Dynamic client registration: the `POST /register` handler."""
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Literal, Self
 
 from fastapi import Request
@@ -80,7 +80,7 @@ def build_register_handler(settings: ServerSettings) -> Callable[[Request], Awai
         redirect_uris = validate_registered_redirect_uris(parsed.redirect_uris)
         record = _build_record(parsed, redirect_uris)
         if approve is not None:
-            record = await _approve(approve, record)
+            record = await _approve(approve, record, settings.scopes)
         secret = generate_token() if record.token_endpoint_auth_method in _SECRET_METHODS else None
         await client_store.create_client(record, secret)
         return JSONResponse(_response_body(record, secret), status_code=201, headers={"Cache-Control": "no-store"})
@@ -88,7 +88,9 @@ def build_register_handler(settings: ServerSettings) -> Callable[[Request], Awai
     return register
 
 
-async def _approve(approve: ApproveRegistrationHook, record: ClientRecord) -> ClientRecord:
+async def _approve(
+    approve: ApproveRegistrationHook, record: ClientRecord, scopes: Mapping[str, str] | None
+) -> ClientRecord:
     """Run the registration hook and return the record to store, refusing or failing as the result demands."""
     snapshot = _protected_values(record)
     result = await call_hook("approve_registration", approve, record)
@@ -105,28 +107,31 @@ async def _approve(approve: ApproveRegistrationHook, record: ClientRecord) -> Cl
     if changed:
         logger.error("Hook approve_registration changed protected fields: %s", ", ".join(changed))
         raise OAuthError(ErrorCode.SERVER_ERROR, 500)
-    return _revalidate(final)
+    return _revalidate(final, scopes)
 
 
 def _protected_values(record: ClientRecord) -> dict[str, object]:
     return record.model_dump(include=set(_PROTECTED_FIELDS))
 
 
-def _revalidate(record: ClientRecord) -> ClientRecord:
-    """Rebuild the record from its dumped fields so every validator runs, and check its scope."""
+def _revalidate(record: ClientRecord, scopes: Mapping[str, str] | None) -> ClientRecord:
+    """Rebuild the record from its dumped fields so every validator runs, and check its scope.
+
+    When `scopes` is configured, every scope token must be one of them.
+    """
     try:
         valid = ClientRecord.model_validate(record.model_dump())
     except ValidationError as e:
         fields = sorted({".".join(str(part) for part in err["loc"]) or "record" for err in e.errors()})
         logger.error("Hook approve_registration returned an invalid record; invalid fields: %s", ", ".join(fields))
         raise OAuthError(ErrorCode.SERVER_ERROR, 500) from e
-    if valid.scope is not None and not _is_valid_scope(valid.scope):
+    if valid.scope is not None and not _is_valid_scope(valid.scope, scopes):
         logger.error("Hook approve_registration returned an invalid record; invalid fields: scope")
         raise OAuthError(ErrorCode.SERVER_ERROR, 500)
     return valid
 
 
-def _is_valid_scope(scope: str) -> bool:
+def _is_valid_scope(scope: str, scopes: Mapping[str, str] | None) -> bool:
     tokens = split_scope(scope)
     if not tokens:
         return False
@@ -134,7 +139,7 @@ def _is_valid_scope(scope: str) -> bool:
         validate_scope_list(tokens)
     except ValueError:
         return False
-    return True
+    return scopes is None or all(token in scopes for token in tokens)
 
 
 def _parse_request(body: bytes) -> _RegistrationRequest:

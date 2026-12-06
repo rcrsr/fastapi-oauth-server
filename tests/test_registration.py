@@ -959,3 +959,66 @@ async def test_register_hook_returning_invalid_record_returns_server_error(
     assert response.status_code == 500
     assert response.json()["error"] == "server_error"
     assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_refusal_passes_status_and_headers_through(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> bool:
+        raise OAuthError(ErrorCode.INVALID_CLIENT_METADATA, 422, {"X-Test": "1"})
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_client_metadata"
+    assert response.headers["x-test"] == "1"
+    assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_appending_redirect_uri_in_place_returns_server_error(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> bool:
+        record.redirect_uris.append("https://evil.example.com/cb")
+        return True
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_setting_scope_outside_configured_scopes_returns_server_error(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return record.model_copy(update={"scope": "read admin"})
+
+    caplog.set_level(logging.ERROR)
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+    assert any("scope" in r.getMessage() for r in caplog.records)
+    assert "admin" not in caplog.text

@@ -298,11 +298,7 @@ def _refusal_response(
     settings: ServerSettings, pending: PendingAuthorization, target: str, code: ErrorCode
 ) -> Response:
     """Build the decision response that redirects to the client with an error, `state`, and `iss`."""
-    params = {"error": code.value}
-    if pending.state is not None:
-        params["state"] = pending.state
-    params["iss"] = settings.issuer
-    return _redirect_url_response(build_redirect(target, params))
+    return _redirect_url_response(_error_redirect_url(settings.issuer, target, code, pending.state))
 
 
 def _parse_decision(body: bytes) -> _DecisionBody:
@@ -543,9 +539,15 @@ def _warn_unknown_scopes(unknown: list[str]) -> None:
         )
 
 
-def _error_redirect(issuer: str, target: str, code: ErrorCode, state: str | None) -> RedirectResponse:
+def _error_redirect_url(issuer: str, target: str, code: ErrorCode, state: str | None) -> str:
     params = {"error": code.value}
     if state is not None:
         params["state"] = state
     params["iss"] = issuer
-    return RedirectResponse(build_redirect(target, params), status_code=302, headers=_NO_STORE_HEADERS)
+    return build_redirect(target, params)
+
+
+def _error_redirect(issuer: str, target: str, code: ErrorCode, state: str | None) -> RedirectResponse:
+    return RedirectResponse(
+        _error_redirect_url(issuer, target, code, state), status_code=302, headers=_NO_STORE_HEADERS
+    )

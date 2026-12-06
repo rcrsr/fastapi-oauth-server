@@ -360,7 +360,7 @@ def test_on_grant_without_context_keyword_is_rejected_at_construction(kind: str)
 
     exc_info = _assert_rejected("on_grant", on_grant=hook)
 
-    assert "keyword-only context" in str(exc_info.value)
+    assert "`context` keyword argument" in str(exc_info.value)
 
 
 @pytest.mark.unit

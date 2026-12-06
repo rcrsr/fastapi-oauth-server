@@ -2564,3 +2564,49 @@ async def test_decision_context_is_not_stored_in_code_record(
     assert stored is not None
     assert "sentinel-ctx-value" not in stored
     assert "context" not in stored
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_null_context_is_refused_as_invalid_request(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+    request_id = await _bound_request(http)
+
+    refused = await http.post(_DECISION, json={"request_id": request_id, "approved": True, "context": None})
+
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_request"
+    assert hook.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_denial_with_valid_context_does_not_call_on_grant(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+
+    response = await _decide(http, await _bound_request(http), approved=False, context={"topic_id": "t1"})
+
+    assert response.status_code == 200
+    assert _redirect_query(response)["error"] == ["access_denied"]
+    assert hook.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_denial_with_invalid_context_is_refused_as_invalid_request(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+
+    response = await _decide(http, await _bound_request(http), approved=False, context={"k": 1})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+    assert hook.calls == []

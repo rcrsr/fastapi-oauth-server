@@ -354,7 +354,7 @@ assert ErrorCode.INSUFFICIENT_SCOPE == "insufficient_scope"
 
 ### `OAuthError`
 
-An OAuth protocol error carrying its code, HTTP status, and optional headers. A hook raises it to refuse a request with a code its hook allows. The code must be an `ErrorCode` member and the status an int from 400 to 599.
+An OAuth protocol error carrying its code, HTTP status, and optional headers. A hook raises it to refuse a request with a code its hook allows. The code must be an `ErrorCode` member and the status an int from 400 to 599. `headers` is a mapping of `str` names to `str` values, copied at construction; no name or value may contain CR, LF, or NUL, or a character outside latin-1. The constructor raises `TypeError` for a bad code or non-`str` headers, and `ValueError` for a status outside 400-599 or an unsafe header. On render, `Content-*`, `Set-Cookie`, `Location`, `Cache-Control`, and `Content-Security-Policy` are dropped.
 
 ```python
 from fastapi_oauth_server import Endpoint, ErrorCode, OAuthError

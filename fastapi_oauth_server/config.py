@@ -597,6 +597,7 @@ def _hook_problem(name: str, hook: object) -> str | None:
 
 
 def _on_grant_problem(hook: object) -> str | None:
+    """Return a problem with `on_grant`, or None; a hook with an uninspectable signature skips that check."""
     problem = _hook_problem("on_grant", hook)
     if problem is not None or hook is None or not callable(hook):
         return problem
@@ -607,7 +608,7 @@ def _on_grant_problem(hook: object) -> str | None:
     try:
         signature.bind(None, None, None, None, context=None)
     except TypeError:
-        return "on_grant must accept a keyword-only context argument"
+        return "on_grant must accept a `context` keyword argument"
     return None
 
 
