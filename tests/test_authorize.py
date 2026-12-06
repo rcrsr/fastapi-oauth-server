@@ -5,7 +5,7 @@ import base64
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
@@ -451,13 +451,18 @@ async def test_authorize_omitted_scope_is_intersected_with_ceiling(
 
 
 class _ScopeHook:
-    def __init__(self, result: Sequence[str] | str | None = None, *, fail: bool = False) -> None:
+    def __init__(
+        self, result: Sequence[str] | str | None = None, *, fail: bool = False, raises: OAuthError | None = None
+    ) -> None:
         self.result = result
         self.fail = fail
+        self.raises = raises
         self.calls: list[tuple[Sequence[str] | None, str]] = []
 
     async def __call__(self, requested: Sequence[str] | None, client: ClientRecord) -> Sequence[str]:
         self.calls.append((requested, client.client_id))
+        if self.raises is not None:
+            raise self.raises
         if self.fail:
             raise RuntimeError("hook failure with secret text")
         return self.result if self.result is not None else (requested or [])  # type: ignore[return-value]
@@ -531,6 +536,17 @@ async def test_authorize_ceiling_still_applies_to_hook_result(
     clients.add(_stored_client("c2", scope="read"))
 
     response = await hooked(_ScopeHook()).get(_AUTHORIZE, params=_query(client_id="c2", scope="read extra"))
+
+    _assert_error_redirect(response, "invalid_scope")
+    assert _pending_keys(ephemeral) == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_scope_hook_raising_invalid_scope_redirects_with_error_state_and_iss(
+    hooked: Callable[[_ScopeHook], httpx2.AsyncClient], ephemeral: _TrackingEphemeralStore
+) -> None:
+    response = await hooked(_ScopeHook(raises=OAuthError(ErrorCode.INVALID_SCOPE))).get(_AUTHORIZE, params=_query())
 
     _assert_error_redirect(response, "invalid_scope")
     assert _pending_keys(ephemeral) == []
@@ -1018,6 +1034,25 @@ async def test_consent_details_rate_limit_refusal_runs_before_current_user(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_consent_details_rate_limit_hook_raising_keeps_status_and_retry_after(
+    clients: InMemoryClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def throttle(request: object, endpoint: object) -> bool:
+        raise OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 503, {"Retry-After": "9"})
+
+    http = make_client(make_app(client_store=clients, rate_limit=throttle))
+
+    response = await http.get(f"{_DETAILS}anything")
+
+    assert response.status_code == 503
+    assert response.json()["error"] == "temporarily_unavailable"
+    assert response.headers["retry-after"] == "9"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_consent_details_report_server_error_when_current_user_returns_non_string(
     clients: InMemoryClientStore,
     make_app: Callable[..., FastAPI],
@@ -1072,8 +1107,11 @@ async def _decide(
     approved: bool = True,
     scopes: list[str] | None = None,
     headers: dict[str, str] | None = None,
+    context: object = None,
 ) -> httpx2.Response:
-    body = {"request_id": request_id, "approved": approved, "scopes": scopes}
+    body: dict[str, object] = {"request_id": request_id, "approved": approved, "scopes": scopes}
+    if context is not None:
+        body["context"] = context
     return await http.post(_DECISION, json=body, headers=headers)
 
 
@@ -1096,15 +1134,20 @@ def _nested(depth: int) -> dict[str, object]:
 
 
 class _GrantHook:
-    def __init__(self, result: object = None, *, fail: bool = False) -> None:
+    def __init__(self, result: object = None, *, fail: bool = False, raises: OAuthError | None = None) -> None:
         self.result = result
         self.fail = fail
+        self.raises = raises
         self.calls: list[tuple[str, str, list[str], str]] = []
+        self.contexts: list[Mapping[str, str]] = []
 
     async def __call__(
-        self, user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str
+        self, user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
     ) -> dict[str, object] | None:
         self.calls.append((user_id, client.client_id, list(scopes), resource))
+        self.contexts.append(context)
+        if self.raises is not None:
+            raise self.raises
         if self.fail:
             raise RuntimeError("hook failure with secret text")
         return self.result  # type: ignore[return-value]
@@ -1562,6 +1605,47 @@ async def test_decision_hook_violation_gives_server_error_logs_hook_name_and_iss
     assert response.json()["error"] == "server_error"
     assert "secret text" not in response.text
     assert any("on_grant" in record.getMessage() for record in caplog.records)
+    assert _issued_codes(ephemeral) == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [ErrorCode.ACCESS_DENIED, ErrorCode.INVALID_SCOPE])
+async def test_decision_grant_hook_refusal_redirects_with_error_and_issues_no_code(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+    ephemeral: _TrackingEphemeralStore,
+    grants: SpyGrantStore,
+    code: ErrorCode,
+) -> None:
+    http = granting(_GrantHook(raises=OAuthError(code)))
+    request_id = await _bound_request(http)
+
+    response = await _decide(http, request_id)
+
+    query = _redirect_query(response)
+    assert response.json()["redirect_url"].startswith(f"{_REDIRECT}?")
+    assert query == {"error": [code.value], "state": ["st-1"], "iss": [_ISSUER]}
+    assert _issued_codes(ephemeral) == []
+    assert grants.grants == []
+    assert (await _decide(http, request_id)).status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_grant_hook_raising_disallowed_code_returns_server_error_and_logs_hook_name(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+    ephemeral: _TrackingEphemeralStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    http = granting(_GrantHook(raises=OAuthError(ErrorCode.INVALID_GRANT)))
+    request_id = await _bound_request(http)
+
+    with caplog.at_level(logging.ERROR):
+        response = await _decide(http, request_id)
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert any("on_grant" in r.getMessage() and "invalid_grant" in r.getMessage() for r in caplog.records)
     assert _issued_codes(ephemeral) == []
 
 
@@ -2389,3 +2473,140 @@ async def test_consent_details_refuse_pending_request_when_client_lists_no_redir
         "error": "invalid_redirect_uri",
         "error_description": ERROR_DESCRIPTIONS[ErrorCode.INVALID_REDIRECT_URI],
     }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_context_reaches_grant_hook(granting: Callable[[_GrantHook], httpx2.AsyncClient]) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+
+    response = await _decide(http, await _bound_request(http), context={"topic_id": "t1"})
+
+    assert response.status_code == 200
+    assert hook.contexts == [{"topic_id": "t1"}]
+    with pytest.raises(TypeError):
+        hook.contexts[0]["x"] = "y"  # type: ignore[index]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_without_context_passes_empty_mapping(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+
+    await _decide(http, await _bound_request(http))
+
+    assert hook.contexts == [{}]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"k": {"n": "v"}},
+        {"k": 1},
+        {"k": None},
+        {f"k{i}": "v" for i in range(17)},
+        {"": "v"},
+        {"k" * 65: "v"},
+        {"k": "v" * 1025},
+        ["a"],
+    ],
+    ids=["nested", "int", "null", "17-entries", "empty-key", "long-key", "long-value", "array"],
+)
+async def test_decision_invalid_context_is_refused_before_consuming(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient], context: object
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+    request_id = await _bound_request(http)
+
+    refused = await http.post(_DECISION, json={"request_id": request_id, "approved": True, "context": context})
+    accepted = await _decide(http, request_id)
+
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_request"
+    assert accepted.status_code == 200
+    assert "code" in _redirect_query(accepted)
+    assert len(hook.calls) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_decision_context_values_are_never_logged(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient], caplog: pytest.LogCaptureFixture, fail: bool
+) -> None:
+    http = granting(_GrantHook(fail=fail))
+    request_id = await _bound_request(http)
+
+    with caplog.at_level(logging.DEBUG):
+        await _decide(http, request_id, context={"topic_id": "sentinel-ctx-value"})
+
+    assert "sentinel-ctx-value" not in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_context_is_not_stored_in_code_record(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient], ephemeral: _TrackingEphemeralStore
+) -> None:
+    http = granting(_GrantHook())
+    request_id = await _bound_request(http)
+
+    code = _redirect_query(await _decide(http, request_id, context={"topic_id": "sentinel-ctx-value"}))["code"][0]
+
+    stored = await ephemeral.get(code_key(code))
+    assert stored is not None
+    assert "sentinel-ctx-value" not in stored
+    assert "context" not in stored
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_null_context_is_refused_as_invalid_request(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+    request_id = await _bound_request(http)
+
+    refused = await http.post(_DECISION, json={"request_id": request_id, "approved": True, "context": None})
+
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_request"
+    assert hook.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_denial_with_valid_context_does_not_call_on_grant(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+
+    response = await _decide(http, await _bound_request(http), approved=False, context={"topic_id": "t1"})
+
+    assert response.status_code == 200
+    assert _redirect_query(response)["error"] == ["access_denied"]
+    assert hook.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_denial_with_invalid_context_is_refused_as_invalid_request(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient],
+) -> None:
+    hook = _GrantHook()
+    http = granting(hook)
+
+    response = await _decide(http, await _bound_request(http), approved=False, context={"k": 1})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+    assert hook.calls == []

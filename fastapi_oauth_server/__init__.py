@@ -12,6 +12,7 @@ from fastapi_oauth_server.config import (
     RateLimitHook,
 )
 from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType, SubjectType
+from fastapi_oauth_server.errors import OAuthError
 from fastapi_oauth_server.models import AccessTokenClaims, ClientRecord, GrantRecord, RefreshTokenRecord
 from fastapi_oauth_server.redis_store import RedisEphemeralStore
 from fastapi_oauth_server.server import OAuthServer
@@ -44,6 +45,7 @@ __all__ = [
     "MetadataFetcher",
     "MetadataResponse",
     "NormalizeScopeHook",
+    "OAuthError",
     "OAuthServer",
     "OnGrantHook",
     "RateLimitHook",

@@ -11,7 +11,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import SplitResult, urlsplit
 
 from fastapi import Request
@@ -47,19 +47,49 @@ _MIN_ACCESS_TOKEN_LIFETIME = timedelta(seconds=1)
 _ENDPOINT_PREFIX = "/oauth"
 
 NormalizeScopeHook = Callable[[Sequence[str] | None, ClientRecord], Awaitable[Sequence[str]]]
-"""Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out."""
+"""Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out.
 
-ApproveRegistrationHook = Callable[[ClientRecord], Awaitable[bool]]
-"""Async hook deciding a dynamic registration: the would-be client in, True to accept out."""
-
-OnGrantHook = Callable[[str, ClientRecord, Sequence[str], str], Awaitable[Mapping[str, object] | None]]
-"""Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
-
-Keys must be strings at every depth and values must be JSON; tuples are stored as JSON arrays.
+The hook may raise `OAuthError` with `invalid_scope`; see the Hooks table in the guide.
 """
 
+ApproveRegistrationHook = Callable[[ClientRecord], Awaitable[ClientRecord | bool]]
+"""Async hook deciding a dynamic registration: the would-be client in, the decision out.
+
+True accepts the client as is, False refuses it with `invalid_client_metadata`, and a `ClientRecord`
+accepts that record in its place. Any other result is a `server_error`. The hook may not change
+`client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`, and the returned
+record is revalidated; a violation is a `server_error` and nothing is stored. A `scope` it sets is
+the client's scope ceiling.
+
+The hook may raise `OAuthError` with `invalid_client_metadata` or `invalid_redirect_uri`; see the Hooks
+table in the guide.
+"""
+
+
+class OnGrantHook(Protocol):
+    """Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
+
+    Keys must be strings at every depth and values must be JSON; tuples are stored as JSON arrays.
+
+    `context` is the consent decision's optional string-to-string `context` member, empty when the
+    decision omitted it. It is untrusted input: the host must authorise it before use. It is never
+    stored. The hook may raise `OAuthError` with `access_denied` or `invalid_scope` to refuse the
+    grant (see the guide's Hooks table).
+    """
+
+    def __call__(
+        self, user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
+    ) -> Awaitable[Mapping[str, object] | None]:
+        """Return the extra claims for this grant, or None for none."""
+        ...
+
+
 RateLimitHook = Callable[[Request, Endpoint], Awaitable[bool]]
-"""Async hook run first on every endpoint: the request and endpoint in, False to refuse with a 429."""
+"""Async hook run first on every endpoint: the request and endpoint in, False to refuse with a 429.
+
+The hook may raise `OAuthError` with `temporarily_unavailable` and its own status and headers, such as
+`Retry-After`; see the Hooks table in the guide.
+"""
 
 
 @dataclass(frozen=True)
@@ -303,7 +333,7 @@ def validate_config(
             lambda: _client_metadata_problem(client_metadata),
             lambda: _hook_problem("normalize_scope", normalize_scope),
             lambda: _hook_problem("approve_registration", approve_registration),
-            lambda: _hook_problem("on_grant", on_grant),
+            lambda: _on_grant_problem(on_grant),
             lambda: _hook_problem("rate_limit", rate_limit),
             lambda: _resource_metadata_problem(resources) if protected_resource_metadata else None,
             lambda: _extra_paths_problem(extra_metadata_paths, standard_paths, routes, resource_urls),
@@ -564,6 +594,22 @@ def _hook_problem(name: str, hook: object) -> str | None:
     if inspect.iscoroutinefunction(hook) or (callable(hook) and inspect.iscoroutinefunction(type(hook).__call__)):
         return None
     return f"{name} must be an async def callable"
+
+
+def _on_grant_problem(hook: object) -> str | None:
+    """Return a problem with `on_grant`, or None; a hook with an uninspectable signature skips that check."""
+    problem = _hook_problem("on_grant", hook)
+    if problem is not None or hook is None or not callable(hook):
+        return problem
+    try:
+        signature = inspect.signature(hook)
+    except (ValueError, TypeError):
+        return None
+    try:
+        signature.bind(None, None, None, None, context=None)
+    except TypeError:
+        return "on_grant must accept a `context` keyword argument"
+    return None
 
 
 def _resource_metadata_path(resource: str) -> str:

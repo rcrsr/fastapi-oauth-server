@@ -86,7 +86,7 @@ client_metadata = ClientMetadataConfig(fetch=fetch)
 
 ### `NormalizeScopeHook`
 
-Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out.
+Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out. The hook may raise `OAuthError` with `invalid_scope`; see the Hooks table in the guide.
 
 ```python
 from collections.abc import Sequence
@@ -100,35 +100,39 @@ async def normalize_scope(requested: Sequence[str] | None, client: ClientRecord)
 
 ### `ApproveRegistrationHook`
 
-Async hook deciding a dynamic registration: the would-be client in, True to accept out.
+Async hook deciding a dynamic registration: the would-be client in, the decision out. True accepts the client as is, False refuses it with `invalid_client_metadata`, and a `ClientRecord` accepts that record in its place. The hook may not change `client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`; any other result is a `server_error`. A `scope` it sets is the client's scope ceiling. The hook may raise `OAuthError` with `invalid_client_metadata` or `invalid_redirect_uri`; see the Hooks table in the guide.
 
 ```python
 from fastapi_oauth_server import ClientRecord
 
 
-async def approve_registration(client: ClientRecord) -> bool:
-    return client.client_name is not None
+async def approve_registration(client: ClientRecord) -> ClientRecord | bool:
+    if client.client_name is None:
+        return False
+    return client.model_copy(update={"client_name": client.client_name.strip(), "scope": "read"})
 ```
 
 ### `OnGrantHook`
 
 Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
 
+A `Protocol` whose call also takes a keyword-only `context: Mapping[str, str]`, the decision's untrusted `context` member (empty when omitted, never stored). The hook may raise `OAuthError` with `access_denied` or `invalid_scope` to refuse the grant.
+
 ```python
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from fastapi_oauth_server import ClientRecord
 
 
 async def on_grant(
-    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str
+    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
 ) -> dict[str, object] | None:
-    return {"org_id": "org-1"}
+    return {"org_id": "org-1", "topic_id": context.get("topic_id")}
 ```
 
 ### `RateLimitHook`
 
-Async hook run first on every endpoint: the request and endpoint in, False to refuse with a 429.
+Async hook run first on every endpoint: the request and endpoint in, False to refuse with a 429. The hook may raise `OAuthError` with `temporarily_unavailable` and its own status and headers, such as `Retry-After`; see the Hooks table in the guide.
 
 ```python
 from fastapi import Request
@@ -346,6 +350,18 @@ from fastapi_oauth_server import ErrorCode
 assert ErrorCode.INVALID_GRANT == "invalid_grant"
 assert ErrorCode.INVALID_TOKEN == "invalid_token"
 assert ErrorCode.INSUFFICIENT_SCOPE == "insufficient_scope"
+```
+
+### `OAuthError`
+
+An OAuth protocol error carrying its code, HTTP status, and optional headers. A hook raises it to refuse a request with a code its hook allows. The code must be an `ErrorCode` member and the status an int from 400 to 599. `headers` is a mapping of `str` names to `str` values, copied at construction; no name or value may contain CR, LF, or NUL, or a character outside latin-1. The constructor raises `TypeError` for a bad code or non-`str` headers, and `ValueError` for a status outside 400-599 or an unsafe header. On render, `Content-*`, `Set-Cookie`, `Location`, `Cache-Control`, and `Content-Security-Policy` are dropped.
+
+```python
+from fastapi_oauth_server import Endpoint, ErrorCode, OAuthError
+
+
+async def rate_limit(request: object, endpoint: Endpoint) -> bool:
+    raise OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 503, {"Retry-After": "30"})
 ```
 
 ### `Endpoint`

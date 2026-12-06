@@ -22,6 +22,7 @@ from fastapi_oauth_server import (
     InMemoryClientStore,
     InMemoryEphemeralStore,
     LifetimeConfig,
+    OAuthError,
     OAuthServer,
 )
 from fastapi_oauth_server.crypto import encode_jwt, load_signing_key
@@ -722,6 +723,22 @@ async def test_revoke_one_grant_and_keep_client_and_other_grant(
     assert clients.deleted == []
     _assert_error(await _refresh(http, first["refresh_token"]), 400, ErrorCode.INVALID_GRANT)
     assert (await _refresh(http, second["refresh_token"])).status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_raising_oauth_error_returns_its_code(
+    build: Callable[..., tuple[OAuthServer, httpx2.AsyncClient]], clients: _SpyClientStore
+) -> None:
+    async def refuse(record: ClientRecord) -> bool:
+        raise OAuthError(ErrorCode.INVALID_CLIENT_METADATA)
+
+    _, http = build(approve_registration=refuse)
+
+    response = await http.post(_REGISTER, json={"redirect_uris": [_REDIRECT]})
+
+    _assert_error(response, 400, ErrorCode.INVALID_CLIENT_METADATA)
+    assert clients.created == []
 
 
 @pytest.mark.unit

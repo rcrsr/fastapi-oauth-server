@@ -18,6 +18,7 @@ from fastapi_oauth_server import (
     InMemoryClientStore,
     InMemoryEphemeralStore,
     LifetimeConfig,
+    OAuthError,
     OAuthServer,
 )
 from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType
@@ -1907,6 +1908,47 @@ async def test_client_credentials_fails_with_server_error_when_normalize_scope_r
     _assert_error(response, 500, "server_error")
     assert "hook detail" not in response.text
     assert "hook detail" in caplog.text
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_scope_hook_refusal_passes_status_and_headers_through(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def refuse(requested: object, client: object) -> list[str]:
+        raise OAuthError(ErrorCode.INVALID_SCOPE, 422, {"X-Test": "1"})
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=refuse)
+
+    response = await _machine_token(http, scope="a")
+
+    _assert_error(response, 422, "invalid_scope")
+    assert response.headers["x-test"] == "1"
+    _assert_nothing_issued(grants)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_scope_hook_raising_invalid_scope_returns_invalid_scope(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def refuse(requested: object, client: object) -> list[str]:
+        raise OAuthError(ErrorCode.INVALID_SCOPE)
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    _, http = _machine_server(server_kwargs, make_client, clients, grants, normalize_scope=refuse)
+
+    response = await _machine_token(http, scope="a")
+
+    _assert_error(response, 400, "invalid_scope")
     _assert_nothing_issued(grants)
 
 

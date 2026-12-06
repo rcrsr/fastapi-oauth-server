@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -288,7 +288,7 @@ class _GrantHook:
         self.calls: list[tuple[str, ClientRecord, list[str], str]] = []
 
     async def __call__(
-        self, user_id: str, client: ClientRecord, scopes: list[str], resource: str
+        self, user_id: str, client: ClientRecord, scopes: list[str], resource: str, /, *, context: Mapping[str, str]
     ) -> dict[str, object] | None:
         self.calls.append((user_id, client, list(scopes), resource))
         return {"tenant": "t1"}
@@ -722,7 +722,7 @@ async def test_unserializable_grant_hook_result_returns_fixed_server_error(
 ) -> None:
     class _BadHook:
         async def __call__(
-            self, user_id: str, client: ClientRecord, scopes: list[str], resource: str
+            self, user_id: str, client: ClientRecord, scopes: list[str], resource: str, /, *, context: Mapping[str, str]
         ) -> dict[str, object]:
             return {"value": object()}
 

@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import logging
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_oauth_server import InMemoryClientStore
-from fastapi_oauth_server.constants import ErrorCode
+from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError, read_bounded_body
 from fastapi_oauth_server.models import ClientRecord
 
@@ -744,3 +744,281 @@ async def test_register_client_refuses_client_credentials_without_calling_hook_o
 
     _assert_refused(response, "invalid_client_metadata", store)
     assert approved == []
+
+
+def _hooked_client(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    approve: Callable[[ClientRecord], Awaitable[ClientRecord | bool]],
+) -> httpx2.AsyncClient:
+    return make_client(
+        make_app(client_store=store, approve_registration=approve, scopes={"read": "Read", "write": "Write"})
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_returning_amended_record_stores_and_returns_it(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return record.model_copy(update={"client_name": "Normalized"})
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body(client_name="  raw  "))
+
+    assert response.status_code == 201
+    assert response.json()["client_name"] == "Normalized"
+    stored = await store.get_client(response.json()["client_id"])
+    assert stored is not None
+    assert stored.client_name == "Normalized"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_forcing_secret_method_issues_client_secret(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return record.model_copy(update={"token_endpoint_auth_method": AuthMethod.CLIENT_SECRET_BASIC})
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body(token_endpoint_auth_method="none"))
+
+    data = response.json()
+    assert response.status_code == 201
+    assert data["token_endpoint_auth_method"] == "client_secret_basic"
+    assert data["client_secret_expires_at"] == 0
+    assert await store.verify_client_secret(data["client_id"], data["client_secret"]) is True
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_setting_scope_ceiling_stores_echoes_and_authorize_enforces_it(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return record.model_copy(update={"scope": "read"})
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 201
+    assert response.json()["scope"] == "read"
+    client_id = response.json()["client_id"]
+    stored = await store.get_client(client_id)
+    assert stored is not None
+    assert stored.scope == "read"
+    refused = await client.get("/oauth/authorize", params=_authorize_query(client_id) | {"scope": "write"})
+    assert refused.status_code == 302
+    assert parse_qs(urlsplit(refused.headers["location"]).query)["error"] == ["invalid_scope"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_requested_scope_never_stored_with_accepting_hook(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    seen: list[str | None] = []
+
+    async def approve(record: ClientRecord) -> bool:
+        seen.append(record.scope)
+        return True
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body(scope="read write"))
+
+    assert response.status_code == 201
+    assert seen == [None]
+    assert "scope" not in response.json()
+    assert store.created[0][0].scope is None
+
+
+def _change_redirect_uris(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(update={"redirect_uris": ["https://evil.example.com/cb"]})
+
+
+def _change_client_id(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(update={"client_id": "other"})
+
+
+def _change_grant_types(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(update={"grant_types": [GrantType.AUTHORIZATION_CODE]})
+
+
+def _add_client_credentials(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(
+        update={
+            "grant_types": [GrantType.AUTHORIZATION_CODE, GrantType.CLIENT_CREDENTIALS],
+            "token_endpoint_auth_method": AuthMethod.CLIENT_SECRET_BASIC,
+        }
+    )
+
+
+def _change_created_at(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(update={"created_at": record.created_at - timedelta(days=1)})
+
+
+def _change_claimed(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(update={"claimed": True})
+
+
+def _change_disabled(record: ClientRecord) -> ClientRecord:
+    return record.model_copy(update={"disabled": True})
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        (_change_client_id, "client_id"),
+        (_change_redirect_uris, "redirect_uris"),
+        (_change_grant_types, "grant_types"),
+        (_add_client_credentials, "grant_types"),
+        (_change_created_at, "created_at"),
+        (_change_claimed, "claimed"),
+        (_change_disabled, "disabled"),
+    ],
+)
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_changing_protected_field_returns_server_error(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    caplog: pytest.LogCaptureFixture,
+    change: Callable[[ClientRecord], ClientRecord],
+    field: str,
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return change(record)
+
+    caplog.set_level(logging.ERROR)
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+    assert any("approve_registration" in r.getMessage() and field in r.getMessage() for r in caplog.records)
+    assert "evil.example.com" not in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_mutating_record_in_place_is_revalidated(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> bool:
+        record.logo_uri = "http://insecure.example.com/logo.png"
+        return True
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+
+
+@pytest.mark.parametrize(
+    "update",
+    [{"logo_uri": "http://insecure.example.com/logo.png"}, {"scope": ""}, {"scope": 'read"'}],
+)
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_returning_invalid_record_returns_server_error(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    update: dict[str, object],
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return record.model_copy(update=update)
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_refusal_passes_status_and_headers_through(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> bool:
+        raise OAuthError(ErrorCode.INVALID_CLIENT_METADATA, 422, {"X-Test": "1"})
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_client_metadata"
+    assert response.headers["x-test"] == "1"
+    assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_appending_redirect_uri_in_place_returns_server_error(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    async def approve(record: ClientRecord) -> bool:
+        record.redirect_uris.append("https://evil.example.com/cb")
+        return True
+
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_hook_setting_scope_outside_configured_scopes_returns_server_error(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def approve(record: ClientRecord) -> ClientRecord:
+        return record.model_copy(update={"scope": "read admin"})
+
+    caplog.set_level(logging.ERROR)
+    client = _hooked_client(store, make_app, make_client, approve)
+
+    response = await client.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "server_error"
+    assert store.created == []
+    assert any("scope" in r.getMessage() for r in caplog.records)
+    assert "admin" not in caplog.text
