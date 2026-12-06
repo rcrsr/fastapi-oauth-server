@@ -369,5 +369,5 @@ class OAuthServer:
 
 def _render_error(error: OAuthError, as_page: bool) -> Response:
     if as_page:
-        return error_page(error.code, error.status_code)
+        return error_page(error.code, error.status_code, headers=error.headers)
     return error_response(error)

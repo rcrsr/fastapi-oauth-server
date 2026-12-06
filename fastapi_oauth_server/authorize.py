@@ -19,11 +19,22 @@ ambiguous, so it is a stage-1 failure. Every other repeated parameter is a stage
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import MappingProxyType
+from typing import Annotated
 from urllib.parse import urlsplit
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 from fastapi_oauth_server import cimd, models
 from fastapi_oauth_server.config import ServerSettings
@@ -72,6 +83,10 @@ _RESERVED_HOOK_NAMES = frozenset(
 )
 _STAGE_TWO_PARAMS = ("response_type", "code_challenge", "code_challenge_method", "scope", "resource", "state")
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+_ContextKey = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
+_ContextValue = Annotated[StrictStr, StringConstraints(max_length=1024)]
+_ContextMap = Annotated[dict[_ContextKey, _ContextValue], Field(max_length=16)]
 
 _HOOK_VALUES_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
@@ -201,6 +216,7 @@ class _DecisionBody(BaseModel):
     request_id: StrictStr
     approved: StrictBool
     scopes: list[StrictStr] | None = None
+    context: _ContextMap = Field(default_factory=dict)
 
 
 def build_consent_decision_handler(settings: ServerSettings) -> Callable[[Request, object], Awaitable[Response]]:
@@ -213,6 +229,10 @@ def build_consent_decision_handler(settings: ServerSettings) -> Callable[[Reques
 
     The approved scopes must be a subset of the requested ones, otherwise the decision is refused as
     `invalid_request`; an empty subset is allowed and issues a code with no scopes.
+
+    The optional `context` member is validated with the rest of the body and handed to `on_grant`
+    as a read-only mapping; it is untrusted, never logged, and never stored. A denied decision
+    validates it and ignores it.
 
     The redirect target is checked again against the freshly resolved client before the request is
     consumed, so a client whose registered redirect URIs changed since the authorize call is refused
@@ -236,14 +256,23 @@ def build_consent_decision_handler(settings: ServerSettings) -> Callable[[Reques
         target = _decision_target(pending, client)
         await _consume_pending(settings, body.request_id)
         if not body.approved:
-            params = {"error": ErrorCode.ACCESS_DENIED.value}
-            if pending.state is not None:
-                params["state"] = pending.state
-            params["iss"] = settings.issuer
-            return _redirect_url_response(build_redirect(target, params))
+            return _refusal_response(settings, pending, target, ErrorCode.ACCESS_DENIED)
         hook_values: dict[str, object] = {}
         if settings.on_grant is not None:
-            result = await call_hook("on_grant", settings.on_grant, user_id, client, approved_scopes, pending.resource)
+            try:
+                result = await call_hook(
+                    "on_grant",
+                    settings.on_grant,
+                    user_id,
+                    client,
+                    approved_scopes,
+                    pending.resource,
+                    context=MappingProxyType(dict(body.context)),
+                )
+            except OAuthError as e:
+                if e.code == ErrorCode.SERVER_ERROR:
+                    raise
+                return _refusal_response(settings, pending, target, e.code)
             hook_values = _checked_hook_values(result)
         code = generate_token()
         record = AuthorizationCode(
@@ -263,6 +292,17 @@ def build_consent_decision_handler(settings: ServerSettings) -> Callable[[Reques
         return _redirect_url_response(build_redirect(target, params))
 
     return decide
+
+
+def _refusal_response(
+    settings: ServerSettings, pending: PendingAuthorization, target: str, code: ErrorCode
+) -> Response:
+    """Build the decision response that redirects to the client with an error, `state`, and `iss`."""
+    params = {"error": code.value}
+    if pending.state is not None:
+        params["state"] = pending.state
+    params["iss"] = settings.issuer
+    return _redirect_url_response(build_redirect(target, params))
 
 
 def _parse_decision(body: bytes) -> _DecisionBody:
@@ -465,7 +505,13 @@ async def _select_scopes(settings: ServerSettings, requested: list[str] | None, 
     hook = settings.normalize_scope
     ceiling = set(models.split_scope(client.scope)) if client.scope is not None else None
     if hook is not None and (requested is None or unknown):
-        granted = _in_declared_order(configured, await call_scope_hook("normalize_scope", hook, requested, client))
+        try:
+            hook_scopes = await call_scope_hook("normalize_scope", hook, requested, client)
+        except OAuthError as e:
+            if e.code == ErrorCode.SERVER_ERROR:
+                raise
+            raise _RedirectableError(e.code) from e
+        granted = _in_declared_order(configured, hook_scopes)
     elif unknown:
         _warn_unknown_scopes(unknown)
         raise _RedirectableError(ErrorCode.INVALID_SCOPE)

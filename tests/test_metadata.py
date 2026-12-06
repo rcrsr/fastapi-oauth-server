@@ -19,12 +19,13 @@ from fastapi_oauth_server import (
     GrantType,
     InMemoryClientStore,
     MetadataResponse,
+    OAuthError,
     OAuthServer,
     RateLimitHook,
     cimd,
 )
 from fastapi_oauth_server.config import ServerSettings, validate_config
-from fastapi_oauth_server.constants import Endpoint
+from fastapi_oauth_server.constants import Endpoint, ErrorCode
 from fastapi_oauth_server.metadata import ProtectedResourceMetadata, build_metadata, build_resource_metadata
 from tests.conftest import ServerKwargs, machine_client
 
@@ -268,6 +269,31 @@ async def test_get_metadata_returns_429_when_rate_limit_refuses(
     }
     assert response.headers["cache-control"] == "no-store"
     assert seen == [Endpoint.METADATA]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_rate_limit_hook_raising_temporarily_unavailable_keeps_status_and_retry_after(
+    make_app: _AppFactory, make_client: _ClientFactory
+) -> None:
+    async def throttle(request: Request, endpoint: Endpoint) -> bool:
+        raise OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 503, {"Retry-After": "7", "Cache-Control": "public"})
+
+    client = make_client(make_app(rate_limit=throttle))
+
+    metadata = await client.get("/.well-known/oauth-authorization-server")
+    page = await client.get("/oauth/authorize", params={"client_id": "c1"})
+
+    assert metadata.status_code == 503
+    assert metadata.json()["error"] == "temporarily_unavailable"
+    assert metadata.headers["retry-after"] == "7"
+    assert metadata.headers["cache-control"] == "no-store"
+    assert page.status_code == 503
+    assert page.headers["content-type"].startswith("text/html")
+    assert "<code>temporarily_unavailable</code>" in page.text
+    assert page.headers["retry-after"] == "7"
+    assert page.headers["cache-control"] == "no-store"
+    assert page.headers["content-security-policy"] == "default-src 'none'"
 
 
 @pytest.mark.integration

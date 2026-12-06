@@ -41,12 +41,22 @@ _MAX_BODY_BYTES = 16 * 1024
 _NO_STORE = "no-store"
 _ERROR_PAGE_CSP = "default-src 'none'"
 
+_HOOK_ALLOWED_CODES: Mapping[str, frozenset[ErrorCode]] = MappingProxyType(
+    {
+        "normalize_scope": frozenset({ErrorCode.INVALID_SCOPE}),
+        "approve_registration": frozenset({ErrorCode.INVALID_CLIENT_METADATA, ErrorCode.INVALID_REDIRECT_URI}),
+        "on_grant": frozenset({ErrorCode.ACCESS_DENIED, ErrorCode.INVALID_SCOPE}),
+        "rate_limit": frozenset({ErrorCode.TEMPORARILY_UNAVAILABLE}),
+    }
+)
+
 
 class OAuthError(Exception):
     """An OAuth protocol error carrying its code, HTTP status, and optional headers.
 
     The client-visible description is always the fixed text for the code;
-    no request value or exception text is carried.
+    no request value or exception text is carried. A hook may raise it to refuse a request
+    with one of the codes its hook allows; any other code from a hook becomes `server_error`.
     """
 
     def __init__(
@@ -60,8 +70,16 @@ class OAuthError(Exception):
         Args:
             code: The OAuth error code.
             status_code: The HTTP status to respond with.
-            headers: Extra response headers, such as `WWW-Authenticate`.
+            headers: Extra response headers, such as `WWW-Authenticate` or `Retry-After`.
+
+        Raises:
+            TypeError: `code` is not an `ErrorCode` member.
+            ValueError: `status_code` is not an int (a bool is refused) from 400 to 599.
         """
+        if not isinstance(code, ErrorCode):
+            raise TypeError("code must be an ErrorCode member")
+        if isinstance(status_code, bool) or not isinstance(status_code, int) or not 400 <= status_code <= 599:
+            raise ValueError("status_code must be an int from 400 to 599")
         super().__init__(code.value)
         self.code = code
         self.status_code = status_code
@@ -94,7 +112,7 @@ def error_response(error: OAuthError) -> JSONResponse:
     return JSONResponse(error_body(error.code), status_code=error.status_code, headers=headers)
 
 
-def error_page(code: ErrorCode, status_code: int = 400) -> HTMLResponse:
+def error_page(code: ErrorCode, status_code: int = 400, *, headers: Mapping[str, str] | None = None) -> HTMLResponse:
     """Build the fixed HTML error page for a code.
 
     The page takes no request value, so nothing can be reflected.
@@ -102,6 +120,8 @@ def error_page(code: ErrorCode, status_code: int = 400) -> HTMLResponse:
     Args:
         code: The OAuth error code.
         status_code: The HTTP status to respond with.
+        headers: Extra response headers, such as `Retry-After`; the fixed `Cache-Control` and
+            `Content-Security-Policy` values always win.
 
     Returns:
         A `no-store` HTML response with a `default-src 'none'` policy.
@@ -113,18 +133,20 @@ def error_page(code: ErrorCode, status_code: int = 400) -> HTMLResponse:
         f"<h1>Authorization error</h1><p><code>{code.value}</code></p>"
         f"<p>{description}</p></body></html>"
     )
-    return HTMLResponse(
-        html,
-        status_code=status_code,
-        headers={"Cache-Control": _NO_STORE, "Content-Security-Policy": _ERROR_PAGE_CSP},
-    )
+    fixed = {"cache-control", "content-security-policy"}
+    page_headers = {name: value for name, value in (headers or {}).items() if name.lower() not in fixed}
+    page_headers["Cache-Control"] = _NO_STORE
+    page_headers["Content-Security-Policy"] = _ERROR_PAGE_CSP
+    return HTMLResponse(html, status_code=status_code, headers=page_headers)
 
 
 async def call_hook(name: str, hook: Callable[_P, Awaitable[_T]], *args: _P.args, **kwargs: _P.kwargs) -> _T:
-    """Call and await an application hook, turning any failure into a `server_error`.
+    """Call and await an application hook, turning any unexpected failure into a `server_error`.
 
-    The hook name and the exception are logged server-side; nothing from the failure reaches
-    the client.
+    A hook may refuse by raising an `OAuthError` whose code is allowed for that hook (see the
+    guide); it passes through unchanged. Any other `OAuthError` is logged by hook name and code
+    and replaced by `server_error`. For any other exception the name and traceback are logged
+    server-side; nothing from the failure reaches the client.
 
     Args:
         name: The hook's argument name, used in the log record.
@@ -137,10 +159,17 @@ async def call_hook(name: str, hook: Callable[_P, Awaitable[_T]], *args: _P.args
         Whatever the hook returns.
 
     Raises:
-        OAuthError: `server_error` with status 500 when the hook raises.
+        OAuthError: the hook's own error when its code is allowed for `name`; `server_error`
+            with status 500 when it raises any other `OAuthError` (logged by name and code) or any
+            other exception (logged with its traceback).
     """
     try:
         return await hook(*args, **kwargs)
+    except OAuthError as e:
+        if e.code in _HOOK_ALLOWED_CODES.get(name, frozenset()):
+            raise
+        logger.error("Hook %s raised %s, which it may not raise", name, e.code.value)
+        raise OAuthError(ErrorCode.SERVER_ERROR, 500) from e
     except Exception as e:
         logger.exception("Hook %s raised an unexpected exception", name)
         raise OAuthError(ErrorCode.SERVER_ERROR, 500) from e

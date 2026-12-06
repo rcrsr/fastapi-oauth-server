@@ -27,6 +27,7 @@ depends_on = [
     "fastapi_oauth_server._version",
     "fastapi_oauth_server.config",
     "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.errors",
     "fastapi_oauth_server.models",
     "fastapi_oauth_server.redis_store",
     "fastapi_oauth_server.server",

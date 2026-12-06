@@ -108,6 +108,7 @@ clients.add(worker, secret=os.environ["NIGHTLY_REPORT_SECRET"])
 - When `scope` is omitted or blank, the token carries the client's `scope` in registered order, or `""` when it is `None`, and `normalize_scope` is not called. This differs from authorize, where the hook also runs when `scope` is omitted.
 - When `scope` is sent, every value must be inside the ceiling or the request fails with `invalid_scope`. `normalize_scope` then receives the de-duplicated list, and its result must also lie inside the ceiling.
 - Unlike authorize, `normalize_scope` runs whenever `scope` is sent, even when every value is a known scope, and a value outside the ceiling fails with `invalid_scope` before the hook runs. Authorize runs the hook only when `scope` is omitted or holds an unknown value.
+- A `normalize_scope` refusal at `/token` returns its code and status as JSON.
 - A machine client never obtains a scope outside its ceiling, because the hook's result is checked against the ceiling again, and a client with no ceiling obtains none. `require_token(scopes=[...])` names such a scope only for user clients.
 - Any confidential `client_credentials` client may get a token for any configured resource, as authorize clients may. There is no per-client resource list: use separate servers, or check `aud` or the client id in the route when it matters.
 - A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all. A revoke that lands while a token request is being served makes that request fail with `invalid_grant` instead of returning a token that verification would reject.
@@ -199,7 +200,16 @@ Delete the stored secret hash with the row.
 
 ## Hooks
 
-Hooks are `async def` callables. A hook that raises produces `server_error` to the client; the exception is logged server-side only.
+Hooks are `async def` callables. A hook may refuse a request by raising `OAuthError` with a code allowed for that hook:
+
+| Hook | Allowed codes |
+|---|---|
+| `normalize_scope` | `invalid_scope` |
+| `approve_registration` | `invalid_client_metadata`, `invalid_redirect_uri` |
+| `on_grant` | `access_denied`, `invalid_scope` |
+| `rate_limit` | `temporarily_unavailable` |
+
+On JSON responses (the token, registration, and consent endpoints, and `rate_limit` on JSON endpoints) an allowed error reaches the client with its code, status, headers, and the fixed description for that code. On the `/authorize` error page it carries its status and headers too, while `Cache-Control` and the CSP stay fixed. Redirect refusals carry only `error`, `state`, and `iss`, and drop status and headers: a `normalize_scope` refusal at `/authorize` is a 302 to the client, and an `on_grant` refusal returns the decision's `redirect_url` and issues no code. Any other `OAuthError`, and any other exception, produces `server_error` with status 500; the hook name and code or exception are logged server-side only.
 
 ### normalize_scope
 
@@ -234,28 +244,41 @@ The hook result is limited only by the client's scope ceiling.
 
 ### approve_registration
 
-`approve_registration(client)` receives the would-be client and returns True to accept. A False result is refused with `invalid_client_metadata`. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500.
+`approve_registration(client)` receives the would-be client and returns one of three results. True accepts the client as is. False refuses it with `invalid_client_metadata`. A `ClientRecord` accepts that record in place of the original, so the hook can normalize or add metadata. To refuse with a specific code, raise `OAuthError(ErrorCode.INVALID_CLIENT_METADATA, 400)` or `OAuthError(ErrorCode.INVALID_REDIRECT_URI, 400)`; no other code is allowed for this hook. Any other result, `None` included, logs an error and returns `server_error` with status 500.
+
+The hook may not change `client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`, whether it returns a new record or mutates the one it received. The server revalidates the final record. A changed protected field, an invalid record, or an invalid `scope` (it must be a non-empty string of valid scope tokens) logs the hook name and field names, returns `server_error` with status 500, and stores nothing. Registration never grants `client_credentials`, because `grant_types` is protected.
+
+A `scope` the hook sets is stored as the client's scope ceiling and appears in the registration response. A scope in the request is still never stored. If the hook sets a secret `token_endpoint_auth_method` on a client that asked for `none`, the response carries a `client_secret`; this breaks clients that cannot keep a secret, so do it only for clients you know can.
 
 ```python
-async def approve_registration(client: ClientRecord) -> bool:
-    return all(uri.startswith("https://") for uri in client.redirect_uris)
+async def approve_registration(client: ClientRecord) -> ClientRecord | bool:
+    if not all(uri.startswith("https://") for uri in client.redirect_uris):
+        return False
+    return client.model_copy(update={"client_name": (client.client_name or "").strip() or None, "scope": "read"})
 ```
 
 ### on_grant
 
-`on_grant(user_id, client, scopes, resource)` runs when the user approves. It returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`, `sub_type`) and of the token response members are reserved.
+`on_grant(user_id, client, scopes, resource, *, context)` runs when the user approves. `context` is the optional `context` object of the consent decision (string keys and values, empty when omitted); it is untrusted input from the browser, so authorise it before use. The context is never stored. The hook returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`, `sub_type`) and of the token response members are reserved.
 
 ```python
 async def on_grant(
-    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str
+    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
 ) -> dict[str, object] | None:
+    topic_id = context.get("topic_id")
+    if topic_id is not None and not await user_owns_topic(user_id, topic_id):
+        raise OAuthError(ErrorCode.ACCESS_DENIED)
     organization = await load_organization(user_id)
-    return {"org_id": organization.id, "org_name": organization.name}
+    return {"org_id": organization.id, "org_name": organization.name, "topic_id": topic_id}
 ```
+
+Claims derived from `context` live on the one grant per (user, client, resource), so the last approval wins for every refresh family of that grant.
 
 ### rate_limit
 
 `rate_limit(request, endpoint)` runs first on every endpoint, before `current_user`. Return True to allow and False to refuse the request with `temporarily_unavailable` and status 429. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500. `endpoint` is an `Endpoint` member.
+
+To refuse with another status, such as 503, or to send `Retry-After`, raise `OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 503, {"Retry-After": "30"})`. The status and headers reach the client on JSON endpoints and on the `/authorize` error page, whose `Cache-Control` and `Content-Security-Policy` stay fixed.
 
 When client metadata documents are on, each document client id that is not cached costs one outbound fetch on `/authorize`, `/token`, `/revoke`, and the consent details and decision routes (`Endpoint.CONSENT`), and the server bounds fetch concurrency (8 at once per event loop, which is one per uvicorn worker process) but not rate; `rate_limit` remains the rate control. Return False for `Endpoint.AUTHORIZE`, `Endpoint.TOKEN`, `Endpoint.REVOKE`, and `Endpoint.CONSENT` to bound it.
 
@@ -298,7 +321,7 @@ Starlette builds some responses itself, so the package's invariants do not cover
 The authorize endpoint validates the request, stores it as a pending request, and redirects the browser to `consent_url` with `request_id` added. Your page then calls two endpoints with the user's session:
 
 1. `GET {issuer}/oauth/authorize/requests/{request_id}` returns the client name, logo, redirect host, resource, and the requested scopes with their descriptions. The first call binds the request to the signed-in user.
-2. `POST {issuer}/oauth/authorize/decision` with a JSON body `{"request_id": "...", "approved": true, "scopes": ["read"]}` returns `{"redirect_url": "..."}`. Navigate the browser to it.
+2. `POST {issuer}/oauth/authorize/decision` with a JSON body `{"request_id": "...", "approved": true, "scopes": ["read"], "context": {"topic_id": "t1"}}` returns `{"redirect_url": "..."}`. Navigate the browser to it. `context` is optional and is passed to `on_grant`.
 
 A pending request lives for 10 minutes and one decision consumes it.
 

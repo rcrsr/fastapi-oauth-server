@@ -63,7 +63,7 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 }
 ```
 
-`POST /oauth/authorize/decision` takes a strict JSON body and requires `Content-Type: application/json`; any other media type is refused with `invalid_request`: `request_id` (string), `approved` (boolean), and optionally `scopes` (list of strings, a subset of the requested scopes). It returns `{"redirect_url": "..."}`: with `code`, `state`, and `iss` on approval, or with `error=access_denied` on denial. An approval whose `scopes` is not a subset of the requested scopes is refused with `invalid_request`; an empty list is a valid subset and issues a code with no scopes. An unknown, expired, or foreign request id is `invalid_request` with status 404. The details endpoint answers `invalid_redirect_uri` when the request carried no `redirect_uri` and the client holds no registered redirect URI.
+`POST /oauth/authorize/decision` takes a strict JSON body and requires `Content-Type: application/json`; any other media type is refused with `invalid_request`: `request_id` (string), `approved` (boolean), optionally `scopes` (list of strings, a subset of the requested scopes), and optionally `context` (an object of at most 16 entries, keys of 1 to 64 characters, string values of at most 1,024 characters; `null`, nesting, and non-string values are refused with `invalid_request` before the request is consumed). `context` is passed to `on_grant`, never stored, and ignored on a denial. It returns `{"redirect_url": "..."}`: with `code`, `state`, and `iss` on approval, or with `error=access_denied` on denial. The `on_grant` hook may refuse an approval, which returns the same shape with `error=access_denied` or `error=invalid_scope`, `state`, and `iss` and issues no code. An approval whose `scopes` is not a subset of the requested scopes is refused with `invalid_request`; an empty list is a valid subset and issues a code with no scopes. An unknown, expired, or foreign request id is `invalid_request` with status 404. The details endpoint answers `invalid_redirect_uri` when the request carried no `redirect_uri` and the client holds no registered redirect URI.
 
 ### Token endpoint
 
@@ -99,7 +99,7 @@ Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their
 
 ### Registration endpoint
 
-`POST /oauth/register` requires `Content-Type: application/json` (any other media type is `invalid_client_metadata`) and takes a JSON object of RFC 7591 client metadata: `redirect_uris` (required), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types`, `application_type` (`web` or `native`), `logo_uri`, and `client_uri`. It refuses `jwks` and `jwks_uri`, and it never stores a requested `scope`. The 201 response returns `client_id`, `client_id_issued_at`, the accepted metadata, and, for secret-holding methods, `client_secret` with `client_secret_expires_at` of 0. A client that never completes a code exchange expires after 24 hours by default.
+`POST /oauth/register` requires `Content-Type: application/json` (any other media type is `invalid_client_metadata`) and takes a JSON object of RFC 7591 client metadata: `redirect_uris` (required), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types`, `application_type` (`web` or `native`), `logo_uri`, and `client_uri`. It refuses `jwks` and `jwks_uri`, and it never stores a requested `scope`. The 201 response returns `client_id`, `client_id_issued_at`, the accepted metadata (including `scope` when the server set a scope ceiling through `approve_registration`; the requested scope is never stored), and, for secret-holding methods, `client_secret` with `client_secret_expires_at` of 0. A client that never completes a code exchange expires after 24 hours by default.
 
 A registration whose `grant_types` lacks `authorization_code` is refused with `invalid_client_metadata`, and so is one whose `grant_types` includes `client_credentials`: machine clients are pre-registered only.
 
@@ -114,17 +114,19 @@ Errors from JSON endpoints use the body `{"error": "<code>", "error_description"
 | `invalid_grant` | 400 | The code, refresh token, redirect URI, or PKCE verifier is invalid, expired, or revoked |
 | `unauthorized_client` | 400 | The client may not use this grant type |
 | `unsupported_grant_type` | 400 | The grant type is not supported |
-| `invalid_scope` | 400 | The requested scope is invalid or not allowed |
-| `access_denied` | redirect | The user denied the request |
+| `invalid_scope` | 400 at `/token`, or the status a `normalize_scope` hook sets; redirect at `/authorize` and in the decision's `redirect_url` | The requested scope is invalid or not allowed, or a `normalize_scope` or `on_grant` hook refused it |
+| `access_denied` | redirect | The user denied the request, or an `on_grant` hook refused the approval; both arrive in the decision's `redirect_url` and issue no code |
 | `unsupported_response_type` | redirect | `response_type` is not `code` |
 | `invalid_target` | redirect or 400 | The resource is invalid or not configured |
-| `invalid_redirect_uri` | 400 | The redirect URI is invalid or not registered |
-| `invalid_client_metadata` | 400 | Registration metadata is invalid or refused |
+| `invalid_redirect_uri` | 400, or the status an `approve_registration` hook sets | The redirect URI is invalid or not registered, or an `approve_registration` hook refused the registration with this code |
+| `invalid_client_metadata` | 400, or the status an `approve_registration` hook sets | Registration metadata is invalid, or an `approve_registration` hook refused the registration (by returning False or raising this code) |
 | `login_required` | 401 | The user must sign in first |
-| `temporarily_unavailable` | 429 | A `rate_limit` hook refused the request |
+| `temporarily_unavailable` | 429, or the 400-599 status a `rate_limit` hook raises it with | A `rate_limit` hook refused the request: False gives 429; a raised `OAuthError` keeps its status and headers, such as `Retry-After` |
 | `invalid_token` | 401, route guard only | A route guard rejected the access token as invalid, expired, or revoked |
 | `insufficient_scope` | 403, route guard only | A route guard found the token lacking a required scope |
-| `server_error` | 500 | An unexpected failure or a failing hook; the cause is logged server-side |
+| `server_error` | 500 | An unexpected failure, a failing hook, or a hook raising a code not allowed for it; the cause is logged server-side |
+
+A hook may refuse only with the codes the guide's [Hooks table](guide.md#hooks) allows it. JSON responses and the `/authorize` error page carry the hook's status and headers; redirect refusals carry only `error`, `state`, and `iss`.
 
 The `invalid_token` and `insufficient_scope` rows do not use the JSON body above. The route guard (`require_token`) answers with a JSON body `{"detail": "<fixed text>"}` and one `WWW-Authenticate` challenge (RFC 6750): `Bearer realm="<resource>"` for a missing credential; with `error="invalid_token", error_description="<fixed text>"` added for a rejected token (401); with `error="insufficient_scope", error_description="<fixed text>", scope="<required scopes>"` added for a missing scope (403). When `protected_resource_metadata` is on, each challenge ends with `resource_metadata="<metadata URL>"`.
 

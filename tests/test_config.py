@@ -38,7 +38,7 @@ async def _current_user() -> str | None:
     return "u1"
 
 
-async def _async_hook(*args: object) -> bool:
+async def _async_hook(*args: object, **kwargs: object) -> bool:
     return True
 
 
@@ -47,7 +47,7 @@ def _sync_hook(*args: object) -> bool:
 
 
 class _AsyncCallable:
-    async def __call__(self, *args: object) -> bool:
+    async def __call__(self, *args: object, **kwargs: object) -> bool:
         return True
 
 
@@ -344,6 +344,31 @@ def test_validate_config_accepts_tightened_client_metadata() -> None:
 @pytest.mark.parametrize("hook", ["normalize_scope", "approve_registration", "on_grant", "rate_limit"])
 def test_validate_config_refuses_sync_hook(hook: str) -> None:
     _assert_rejected(hook, **{hook: _sync_hook})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["function", "object"])
+def test_on_grant_without_context_keyword_is_rejected_at_construction(kind: str) -> None:
+    class _NoContext:
+        async def __call__(self, user_id: str, client: object, scopes: object, resource: str, /) -> None:
+            return None
+
+    async def no_context(user_id: str, client: object, scopes: object, resource: str, /) -> None:
+        return None
+
+    hook = no_context if kind == "function" else _NoContext()
+
+    exc_info = _assert_rejected("on_grant", on_grant=hook)
+
+    assert "keyword-only context" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_on_grant_accepting_kwargs_is_accepted() -> None:
+    async def with_kwargs(*args: object, **kwargs: object) -> None:
+        return None
+
+    assert _build(on_grant=with_kwargs).on_grant is with_kwargs
 
 
 @pytest.mark.unit
