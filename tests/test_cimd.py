@@ -813,7 +813,7 @@ async def test_resolve_client_returns_stored_client(settings_factory: Callable[.
 async def test_resolve_client_deletes_expired_unclaimed_client_and_treats_it_as_unknown(
     settings_factory: Callable[..., ServerSettings],
 ) -> None:
-    store = InMemoryClientStore(unclaimed_lifetime=timedelta(days=365))
+    store = InMemoryClientStore()
     store.add(_stored_client(claimed=False, created_at=utc_now() - timedelta(hours=25)))
 
     with pytest.raises(OAuthError) as raised:
@@ -839,7 +839,7 @@ async def test_resolve_client_keeps_unclaimed_client_within_lifetime(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resolve_client_never_expires_claimed_client(settings_factory: Callable[..., ServerSettings]) -> None:
-    store = InMemoryClientStore(unclaimed_lifetime=timedelta(days=365))
+    store = InMemoryClientStore()
     store.add(_stored_client(claimed=True, created_at=utc_now() - timedelta(days=100)))
 
     client = await resolve_client(settings_factory(client_store=store), "dyn-1")

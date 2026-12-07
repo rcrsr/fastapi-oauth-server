@@ -1024,7 +1024,7 @@ async def test_code_and_pending_request_lifetime_is_fixed_whatever_the_lifetimes
     frozen_clock: list[datetime],
 ) -> None:
     long = timedelta(days=365)
-    clients = InMemoryClientStore()
+    clients = InMemoryClientStore(unclaimed_lifetime=long)
     clients.add(ClientRecord(client_id="c1", redirect_uris=[_REDIRECT]))
     lifetimes = LifetimeConfig(access_token=long, refresh_token=long, unclaimed_client=long)
     http = make_client(make_app(client_store=clients, lifetimes=lifetimes))

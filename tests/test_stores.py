@@ -18,9 +18,10 @@ import pytest
 import pytest_asyncio
 from fakeredis import FakeAsyncRedis, FakeServer
 from fastapi import FastAPI
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from redis.exceptions import WatchError
 
-from fastapi_oauth_server import ClientMetadataConfig, MetadataResponse, OAuthServer, cimd, stores
+from fastapi_oauth_server import ClientMetadataConfig, MetadataResponse, OAuthServer, cimd, redis_store, stores
 from fastapi_oauth_server.cimd import fetch_client_document
 from fastapi_oauth_server.constants import AuthMethod, GrantType
 from fastapi_oauth_server.crypto import hash_token
@@ -335,12 +336,17 @@ async def test_add_replaces_existing_client_id(client_store: InMemoryClientStore
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_delete_grant_leaves_no_index_entries_in_memory_store(grant_store: InMemoryGrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh("h1", "g1"))
-    await grant_store.add_refresh_token(_refresh("h2", "g2"))
+    g1 = (await grant_store.upsert_grant("u1", "c1", "r", ["a"], {})).grant_id
+    g2 = (await grant_store.upsert_grant("u2", "c1", "r", ["a"], {})).grant_id
+    await grant_store.add_refresh_token(_refresh("h1", g1))
+    await grant_store.add_refresh_token(_refresh("h2", g2))
+    assert set(grant_store._refresh_tokens) == {"h1", "h2"}
+    assert set(grant_store._token_hashes_by_grant) == {g1, g2}
 
-    await grant_store.delete_grant("g1")
-    await grant_store.add_refresh_token(_refresh("h3", "g2"))
-    await grant_store.delete_grant("g2")
+    await grant_store.delete_grant(g1)
+    await grant_store.add_refresh_token(_refresh("h3", g2))
+    assert set(grant_store._refresh_tokens) == {"h2", "h3"}
+    await grant_store.delete_grant(g2)
 
     assert grant_store._refresh_tokens == {}
     assert grant_store._token_hashes_by_grant == {}
@@ -880,13 +886,17 @@ def _interfere_after_first_read(
     return fired
 
 
-def _touch_watched_keys_after_every_read(redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+def _touch_watched_keys_after_every_read(
+    redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[bool], list[WatchError]]:
     """After every read inside a watched pipeline, rewrite each watched string key to its current value.
 
-    Absent keys are never created. Fails after 64 interferences.
+    Absent keys are never created. Fails after 64 interferences. Returns the interference markers and
+    the `WatchError`s that `execute` raised.
     """
     real_pipeline = redis_client.pipeline
     fired: list[bool] = []
+    conflicts: list[WatchError] = []
 
     def pipeline(*args: object, **kwargs: object) -> object:
         pipe = real_pipeline(*args, **kwargs)  # type: ignore[arg-type]
@@ -911,13 +921,23 @@ def _touch_watched_keys_after_every_read(redis_client: FakeAsyncRedis, monkeypat
 
             setattr(pipe, command, intercepted)
 
+        real_execute = pipe.execute
+
+        async def execute(*call_args: object) -> object:
+            try:
+                return await real_execute(*call_args)  # type: ignore[arg-type]
+            except WatchError as e:
+                conflicts.append(e)
+                raise
+
         pipe.watch = watch  # type: ignore[method-assign]
+        pipe.execute = execute  # type: ignore[method-assign]
         intercept("get")
         intercept("zrange")
         return pipe
 
     monkeypatch.setattr(redis_client, "pipeline", pipeline)
-    return fired
+    return fired, conflicts
 
 
 @pytest.mark.unit
@@ -1065,6 +1085,99 @@ async def test_redis_client_store_create_client_sweeps_at_most_once_per_interval
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_redis_client_store_purge_removes_at_most_one_batch_per_sweep(
+    redis_client: FakeAsyncRedis, frozen_clock: list[datetime]
+) -> None:
+    store = RedisClientStore(redis_client, unclaimed_lifetime=timedelta(hours=1))
+    store.bind()
+    old = frozen_clock[0] - timedelta(hours=2)
+    batch = redis_store._SWEEP_BATCH_SIZE
+    for index in range(batch + 5):
+        await store.create_client(_client(f"stale-{index}", claimed=False, created_at=old), None)
+    frozen_clock[0] += timedelta(seconds=61)
+
+    await store.create_client(_client("trigger"), None)
+
+    remaining = await redis_client.zcard("fastapi-oauth-server:client-unclaimed")
+    assert remaining == 5
+
+    frozen_clock[0] += timedelta(seconds=61)
+    await store.create_client(_client("trigger-two"), None)
+
+    assert await redis_client.zcard("fastapi-oauth-server:client-unclaimed") == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_concurrent_creates_during_due_sweep_scan_once(
+    redis_client: FakeAsyncRedis, frozen_clock: list[datetime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RedisClientStore(redis_client, unclaimed_lifetime=timedelta(hours=1))
+    store.bind()
+    scans: list[bool] = []
+    real_zrangebyscore = redis_client.zrangebyscore
+
+    async def counting_zrangebyscore(*args: object, **kwargs: object) -> object:
+        scans.append(True)
+        await asyncio.sleep(0)
+        return await real_zrangebyscore(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(redis_client, "zrangebyscore", counting_zrangebyscore)
+
+    await asyncio.gather(*(store.create_client(_client(f"c{index}"), None) for index in range(5)))
+
+    assert scans == [True]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("record_type", [ClientRecord, GrantRecord, RefreshTokenRecord])
+def test_record_validation_error_text_omits_the_corrupt_input(record_type: type[BaseModel]) -> None:
+    corrupt = json.dumps({"user_id": "secret-user", "client_name": "secret-name", "extra_claims": "secret-claims"})
+
+    with pytest.raises(ValidationError) as raised:
+        record_type.model_validate_json(corrupt)
+
+    text = str(raised.value)
+    assert "secret-user" not in text
+    assert "secret-name" not in text
+    assert "secret-claims" not in text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_add_refresh_token_conflicts_with_grant_deleted_during_call(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    grant_key = f"fastapi-oauth-server:grant:{grant.grant_id}"
+    real_pipeline = redis_client.pipeline
+    deleted: list[bool] = []
+
+    def pipeline(*args: object, **kwargs: object) -> object:
+        pipe = real_pipeline(*args, **kwargs)  # type: ignore[arg-type]
+        real_zrangebyscore = pipe.zrangebyscore
+
+        async def zrangebyscore(*call_args: object) -> object:
+            result = await real_zrangebyscore(*call_args)  # type: ignore[arg-type]
+            if not deleted:
+                deleted.append(True)
+                await redis_client.delete(grant_key)
+            return result
+
+        pipe.zrangebyscore = zrangebyscore  # type: ignore[method-assign]
+        return pipe
+
+    monkeypatch.setattr(redis_client, "pipeline", pipeline)
+
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id))
+
+    assert deleted == [True]
+    assert await redis_grant_store.get_refresh_token("h1") is None
+    assert not await redis_client.exists(f"fastapi-oauth-server:grant-refresh:{grant.grant_id}")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_redis_client_store_purge_keeps_client_within_lifetime(
     redis_client_store: RedisClientStore, frozen_clock: list[datetime]
 ) -> None:
@@ -1096,13 +1209,14 @@ async def test_redis_grant_store_add_refresh_token_uses_absolute_expiry_when_soo
     redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, frozen_clock: list[datetime]
 ) -> None:
     absolute = frozen_clock[0] + timedelta(hours=1)
-    token = _refresh_record("g1").model_copy(
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    token = _refresh_record(grant.grant_id).model_copy(
         update={"expires_at": frozen_clock[0] + timedelta(hours=10), "absolute_expires_at": absolute}
     )
 
     await redis_grant_store.add_refresh_token(token)
 
-    score = await redis_client.zscore("fastapi-oauth-server:grant-refresh:g1", "h1")
+    score = await redis_client.zscore(f"fastapi-oauth-server:grant-refresh:{grant.grant_id}", "h1")
     assert score == pytest.approx(absolute.timestamp())
     assert await redis_client.ttl("fastapi-oauth-server:refresh:h1") == -1
 
@@ -1112,7 +1226,8 @@ async def test_redis_grant_store_add_refresh_token_uses_absolute_expiry_when_soo
 async def test_redis_grant_store_mark_refresh_token_used_returns_false_on_watch_conflict_without_retry(
     redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await redis_grant_store.add_refresh_token(_refresh_record("g1"))
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id))
     fired = _interfere_after_first_read(redis_client, monkeypatch, "fastapi-oauth-server:refresh:h1")
 
     assert not await redis_grant_store.mark_refresh_token_used("h1", utc_now())
@@ -1131,18 +1246,37 @@ async def test_redis_grant_store_delete_grant_survives_perpetual_watch_conflicts
     grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
     await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id, "h1"))
     await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id, "h2"))
-    fired = _touch_watched_keys_after_every_read(redis_client, monkeypatch)
-
-    await redis_grant_store.delete_grant(grant.grant_id)
+    tuple_key = redis_grant_store._tuple_key("u1", "c1", "https://r.test")
+    with monkeypatch.context() as interference:
+        fired, conflicts = _touch_watched_keys_after_every_read(redis_client, interference)
+        await redis_grant_store.delete_grant(grant.grant_id)
 
     assert len(fired) >= 1
+    assert len(conflicts) == 1  # the tuple-pointer removal conflicted once and was not retried
     assert await redis_grant_store.get_grant(grant.grant_id) is None
     assert await redis_grant_store.find_grant("u1", "c1", "https://r.test") is None
     assert await redis_grant_store.get_refresh_token("h1") is None
     assert await redis_grant_store.get_refresh_token("h2") is None
     assert not await redis_client.exists(f"fastapi-oauth-server:grant-refresh:{grant.grant_id}")
+    assert await redis_client.get(tuple_key) == grant.grant_id  # the conflicted pointer removal is not retried
     again = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
     assert again.grant_id != grant.grant_id
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_delete_grant_of_missing_grant_removes_orphan_token_index(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis
+) -> None:
+    index_key = "fastapi-oauth-server:grant-refresh:gone"
+    token_key = "fastapi-oauth-server:refresh:h1"
+    await redis_client.zadd(index_key, {"h1": utc_now().timestamp() + 3600})
+    await redis_client.set(token_key, "{}")
+
+    await redis_grant_store.delete_grant("gone")
+
+    assert not await redis_client.exists(index_key)
+    assert not await redis_client.exists(token_key)
 
 
 @pytest.mark.unit
@@ -1538,7 +1672,7 @@ async def test_expired_cache_entry_is_refetched_by_store_that_ignores_ttl(frozen
 async def test_expired_unclaimed_client_is_refused_by_store_that_never_purges(
     make_app: Callable[..., FastAPI], make_client: Callable[[FastAPI], httpx2.AsyncClient]
 ) -> None:
-    clients = InMemoryClientStore(unclaimed_lifetime=timedelta(days=365))
+    clients = InMemoryClientStore()
     clients.add(_client("c1", redirect_uris=[_REDIRECT], claimed=False, created_at=utc_now() - timedelta(hours=25)))
     http = _http(make_app, make_client, client_store=clients)
 

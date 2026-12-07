@@ -118,7 +118,10 @@ class GrantStore(abc.ABC):
 
     @abc.abstractmethod
     async def add_refresh_token(self, record: RefreshTokenRecord) -> None:
-        """Insert a refresh token record."""
+        """Insert a refresh token record, doing nothing when the grant it names does not exist.
+
+        The check keeps a token from outliving a grant deleted while the token was being issued.
+        """
 
     @abc.abstractmethod
     async def get_refresh_token(self, token_hash: str) -> RefreshTokenRecord | None:
@@ -377,7 +380,12 @@ class InMemoryGrantStore(GrantStore):
             self._refresh_tokens.pop(token_hash, None)
 
     async def add_refresh_token(self, record: RefreshTokenRecord) -> None:
-        """Insert a copy of the refresh token record, dropping expired tokens of the same grant."""
+        """Insert a copy of the refresh token record, dropping expired tokens of the same grant.
+
+        Does nothing when the grant is absent.
+        """
+        if record.grant_id not in self._grants:
+            return
         now = models.utc_now()
         hashes = self._token_hashes_by_grant.setdefault(record.grant_id, set())
         for token_hash in [h for h in hashes if refresh_token_expiry(self._refresh_tokens[h]) <= now]:

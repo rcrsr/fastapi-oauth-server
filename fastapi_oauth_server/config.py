@@ -378,6 +378,7 @@ def validate_config(
             lambda: _bind_problem("grant_store", grant_store),
             lambda: _bind_problem("ephemeral_store", ephemeral_store),
             lambda: _lifetimes_problem(lifetimes),
+            lambda: _client_store_lifetime_problem(client_store, lifetime_config),
             lambda: _client_metadata_problem(client_metadata),
             lambda: _hook_problem("normalize_scope", normalize_scope),
             lambda: _approve_registration_problem(approve_registration, dynamic_registration, client_metadata),
@@ -611,6 +612,15 @@ def _lifetimes_problem(lifetimes: LifetimeConfig | None) -> str | None:
             lambda: _lifetime_range_problem(lifetimes),
         )
     )
+
+
+def _client_store_lifetime_problem(client_store: object, lifetimes: LifetimeConfig) -> str | None:
+    store_lifetime = getattr(client_store, "unclaimed_lifetime", None)
+    if not isinstance(lifetimes, LifetimeConfig) or not isinstance(store_lifetime, timedelta):
+        return None
+    if store_lifetime != lifetimes.unclaimed_client:
+        return "client_store.unclaimed_lifetime must equal lifetimes.unclaimed_client"
+    return None
 
 
 def _lifetime_type_problem(lifetimes: LifetimeConfig) -> str | None:

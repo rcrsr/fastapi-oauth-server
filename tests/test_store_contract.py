@@ -1,8 +1,16 @@
-"""Behavior every client store and grant store must share, run against the in-memory and Redis implementations."""
+"""Behavior every client store and grant store must share, run against the in-memory and Redis implementations.
+
+The `redis` param uses fakeredis. Set `OAUTH_TEST_REDIS_URL` (for example `redis://localhost:6379/15`) to also run
+every test against a real Redis server through the `real-redis` param; it is skipped otherwise. Each test uses its own
+random key prefix and deletes only the keys under it.
+"""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import os
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 import httpx2
 import pytest
@@ -25,6 +33,9 @@ from fastapi_oauth_server import (
 )
 from tests.conftest import machine_client
 
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
+
 _MACHINE_SECRET = "machine-secret"
 
 
@@ -43,6 +54,11 @@ def _refresh(token_hash: str = "h1", grant_id: str = "g1", **overrides: object) 
     }
     fields.update(overrides)
     return RefreshTokenRecord.model_validate(fields)
+
+
+async def _grant_id(store: GrantStore, user_id: str = "u") -> str:
+    """Create a grant and return its id, so a refresh token can name an existing grant."""
+    return (await store.upsert_grant(user_id, "c", "r", ["a"], {})).grant_id
 
 
 _WARM_CONNECTIONS = 64  # above the widest gather in this file (50 callers)
@@ -85,22 +101,59 @@ async def test_interleaving_redis_exposes_lost_update() -> None:
     assert await redis.get("counter") == "1"
 
 
-@pytest_asyncio.fixture(name="client_store", params=["memory", "redis"])
-async def client_store_fixture(request: pytest.FixtureRequest) -> ClientStore:
-    if request.param == "memory":
-        return InMemoryClientStore()
-    store = RedisClientStore(await _interleaving_redis())
-    store.bind()
-    return store
+_REAL_REDIS_URL_VARIABLE = "OAUTH_TEST_REDIS_URL"
 
 
-@pytest_asyncio.fixture(name="grant_store", params=["memory", "redis"])
-async def grant_store_fixture(request: pytest.FixtureRequest) -> GrantStore:
+async def _real_redis_client() -> "Redis":
+    """Connect to the Redis server named by `OAUTH_TEST_REDIS_URL`, or skip the test when it is unset."""
+    url = os.environ.get(_REAL_REDIS_URL_VARIABLE)
+    if not url:
+        pytest.skip(f"set {_REAL_REDIS_URL_VARIABLE} to run the store contract against a real Redis server")
+    from redis import asyncio as redis_asyncio
+
+    return redis_asyncio.from_url(url, decode_responses=True)
+
+
+async def _drop_prefixed_keys(redis: "Redis", key_prefix: str) -> None:
+    """Delete only the keys under the test's own prefix, never the whole database."""
+    keys = [key async for key in redis.scan_iter(match=f"{key_prefix}*")]
+    if keys:
+        await redis.delete(*keys)
+    await redis.aclose()
+
+
+@pytest_asyncio.fixture(name="client_store", params=["memory", "redis", "real-redis"])
+async def client_store_fixture(request: pytest.FixtureRequest) -> AsyncGenerator[ClientStore]:
     if request.param == "memory":
-        return InMemoryGrantStore()
-    store = RedisGrantStore(await _interleaving_redis())
-    store.bind()
-    return store
+        yield InMemoryClientStore()
+    elif request.param == "redis":
+        store = RedisClientStore(await _interleaving_redis())
+        store.bind()
+        yield store
+    else:
+        redis = await _real_redis_client()
+        key_prefix = f"oauth-test-{uuid.uuid4().hex}:"
+        store = RedisClientStore(redis, key_prefix=key_prefix)
+        store.bind()
+        yield store
+        await _drop_prefixed_keys(redis, key_prefix)
+
+
+@pytest_asyncio.fixture(name="grant_store", params=["memory", "redis", "real-redis"])
+async def grant_store_fixture(request: pytest.FixtureRequest) -> AsyncGenerator[GrantStore]:
+    if request.param == "memory":
+        yield InMemoryGrantStore()
+    elif request.param == "redis":
+        store = RedisGrantStore(await _interleaving_redis())
+        store.bind()
+        yield store
+    else:
+        redis = await _real_redis_client()
+        key_prefix = f"oauth-test-{uuid.uuid4().hex}:"
+        store = RedisGrantStore(redis, key_prefix=key_prefix)
+        store.bind()
+        yield store
+        await _drop_prefixed_keys(redis, key_prefix)
 
 
 # ---------------------------------------------------------------- client stores
@@ -269,12 +322,24 @@ async def test_find_and_get_grant_return_stored_grant(grant_store: GrantStore) -
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_add_refresh_token_then_get_returns_record(grant_store: GrantStore) -> None:
-    record = _refresh()
+    record = _refresh(grant_id=await _grant_id(grant_store))
 
     await grant_store.add_refresh_token(record)
 
     assert await grant_store.get_refresh_token("h1") == record
     assert await grant_store.get_refresh_token("missing") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_refresh_token_writes_nothing_when_grant_is_absent(grant_store: GrantStore) -> None:
+    await grant_store.add_refresh_token(_refresh("h1", "missing-grant"))
+
+    assert await grant_store.get_refresh_token("h1") is None
+    grant_id = await _grant_id(grant_store)
+    await grant_store.delete_grant(grant_id)
+    await grant_store.add_refresh_token(_refresh("h2", grant_id))
+    assert await grant_store.get_refresh_token("h2") is None
 
 
 @pytest.mark.unit
@@ -295,7 +360,9 @@ async def test_upsert_grant_creates_then_updates_keeping_grant_id(grant_store: G
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_upsert_grant_concurrent_calls_yield_one_grant(grant_store: GrantStore) -> None:
-    grants = await asyncio.gather(*(grant_store.upsert_grant("u", "c", "r", ["a"], {}) for _ in range(50)))
+    # Each conflict a caller hits comes from another caller's commit, and a caller's attempts do not overlap in
+    # time, so N callers conflict at most N - 1 times each. The Redis store makes 16 attempts: 16 callers always finish.
+    grants = await asyncio.gather(*(grant_store.upsert_grant("u", "c", "r", ["a"], {}) for _ in range(16)))
 
     assert len({g.grant_id for g in grants}) == 1
 
@@ -343,7 +410,7 @@ async def test_upsert_grant_gives_empty_user_a_different_grant_than_null_user(gr
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_upsert_grant_concurrent_calls_with_null_user_yield_one_grant(grant_store: GrantStore) -> None:
-    grants = await asyncio.gather(*(grant_store.upsert_grant(None, "c", "r", ["a"], {}) for _ in range(20)))
+    grants = await asyncio.gather(*(grant_store.upsert_grant(None, "c", "r", ["a"], {}) for _ in range(16)))
 
     assert len({g.grant_id for g in grants}) == 1
 
@@ -386,20 +453,14 @@ async def test_delete_grant_removes_grant_and_all_its_tokens(grant_store: GrantS
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_delete_grant_removes_tokens_when_grant_record_is_absent_and_leaves_other_grants(
-    grant_store: GrantStore,
-) -> None:
-    await grant_store.add_refresh_token(_refresh("h1", "g1"))
-    await grant_store.add_refresh_token(_refresh("h2", "g2"))
+async def test_delete_grant_of_unknown_grant_leaves_tokens_of_other_grants(grant_store: GrantStore) -> None:
+    kept = await _grant_id(grant_store)
+    await grant_store.add_refresh_token(_refresh("h2", kept))
 
-    await grant_store.delete_grant("g1")
+    await grant_store.delete_grant("missing-grant")
 
-    assert await grant_store.get_refresh_token("h1") is None
     assert await grant_store.get_refresh_token("h2") is not None
-    await grant_store.add_refresh_token(_refresh("h3", "g2"))
-    await grant_store.delete_grant("g2")
-    assert await grant_store.get_refresh_token("h2") is None
-    assert await grant_store.get_refresh_token("h3") is None
+    assert await grant_store.get_grant(kept) is not None
 
 
 async def _after_yields(count: int, operation: Awaitable[object]) -> None:
@@ -424,8 +485,6 @@ async def test_delete_grant_concurrent_with_issuance_leaves_no_token_of_grant(gr
                     grant_store.add_refresh_token(_refresh(issued, grant.grant_id)),
                 ),
             )
-            if await grant_store.get_grant(grant.grant_id) is None:
-                await grant_store.delete_grant(grant.grant_id)
 
             assert await grant_store.get_grant(grant.grant_id) is None
             assert await grant_store.get_refresh_token(seeded) is None
@@ -438,12 +497,13 @@ async def test_add_refresh_token_drops_expired_tokens_of_same_grant_only(
     grant_store: GrantStore, frozen_clock: list[datetime]
 ) -> None:
     soon = models.utc_now() + timedelta(minutes=1)
-    await grant_store.add_refresh_token(_refresh("idle", "g1", expires_at=soon))
-    await grant_store.add_refresh_token(_refresh("capped", "g1", absolute_expires_at=soon))
-    await grant_store.add_refresh_token(_refresh("other", "g2", expires_at=soon))
+    g1, g2 = await _grant_id(grant_store, "u1"), await _grant_id(grant_store, "u2")
+    await grant_store.add_refresh_token(_refresh("idle", g1, expires_at=soon))
+    await grant_store.add_refresh_token(_refresh("capped", g1, absolute_expires_at=soon))
+    await grant_store.add_refresh_token(_refresh("other", g2, expires_at=soon))
     frozen_clock[0] += timedelta(minutes=2)
 
-    await grant_store.add_refresh_token(_refresh("new", "g1", expires_at=models.utc_now() + timedelta(days=1)))
+    await grant_store.add_refresh_token(_refresh("new", g1, expires_at=models.utc_now() + timedelta(days=1)))
 
     assert await grant_store.get_refresh_token("idle") is None
     assert await grant_store.get_refresh_token("capped") is None
@@ -456,11 +516,12 @@ async def test_add_refresh_token_drops_expired_tokens_of_same_grant_only(
 async def test_add_refresh_token_keeps_used_unexpired_token_for_reuse_detection(
     grant_store: GrantStore, frozen_clock: list[datetime]
 ) -> None:
-    await grant_store.add_refresh_token(_refresh("used", "g1"))
+    g1 = await _grant_id(grant_store)
+    await grant_store.add_refresh_token(_refresh("used", g1))
     await grant_store.mark_refresh_token_used("used", models.utc_now())
     frozen_clock[0] += timedelta(minutes=2)
 
-    await grant_store.add_refresh_token(_refresh("next", "g1"))
+    await grant_store.add_refresh_token(_refresh("next", g1))
 
     kept = await grant_store.get_refresh_token("used")
     assert kept is not None
@@ -472,7 +533,8 @@ async def test_add_refresh_token_keeps_used_unexpired_token_for_reuse_detection(
 async def test_get_refresh_token_keeps_expired_used_token_until_next_add_for_grant(
     grant_store: GrantStore, frozen_clock: list[datetime]
 ) -> None:
-    await grant_store.add_refresh_token(_refresh("used", "g1", expires_at=models.utc_now() + timedelta(minutes=1)))
+    g1 = await _grant_id(grant_store)
+    await grant_store.add_refresh_token(_refresh("used", g1, expires_at=models.utc_now() + timedelta(minutes=1)))
     await grant_store.mark_refresh_token_used("used", models.utc_now())
     frozen_clock[0] += timedelta(minutes=2)
 
@@ -480,7 +542,7 @@ async def test_get_refresh_token_keeps_expired_used_token_until_next_add_for_gra
     assert kept is not None
     assert kept.used_at is not None
 
-    await grant_store.add_refresh_token(_refresh("next", "g1"))
+    await grant_store.add_refresh_token(_refresh("next", g1))
 
     assert await grant_store.get_refresh_token("used") is None
 
@@ -488,7 +550,7 @@ async def test_get_refresh_token_keeps_expired_used_token_until_next_add_for_gra
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mark_refresh_token_used_sets_once_and_returns_false_for_absent_token(grant_store: GrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh())
+    await grant_store.add_refresh_token(_refresh(grant_id=await _grant_id(grant_store)))
     used_at = models.utc_now()
 
     assert await grant_store.mark_refresh_token_used("h1", used_at) is True
@@ -502,7 +564,7 @@ async def test_mark_refresh_token_used_sets_once_and_returns_false_for_absent_to
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mark_refresh_token_used_concurrent_calls_yield_one_true(grant_store: GrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh())
+    await grant_store.add_refresh_token(_refresh(grant_id=await _grant_id(grant_store)))
 
     results = await asyncio.gather(*(grant_store.mark_refresh_token_used("h1", models.utc_now()) for _ in range(50)))
 
@@ -513,7 +575,7 @@ async def test_mark_refresh_token_used_concurrent_calls_yield_one_true(grant_sto
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mark_refresh_token_used_rejects_naive_datetime(grant_store: GrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh("h1"))
+    await grant_store.add_refresh_token(_refresh("h1", await _grant_id(grant_store)))
 
     with pytest.raises(ValueError, match="timezone-aware"):
         await grant_store.mark_refresh_token_used("h1", datetime(2030, 1, 1))
@@ -526,7 +588,7 @@ async def test_mark_refresh_token_used_rejects_naive_datetime(grant_store: Grant
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mark_refresh_token_used_normalizes_to_utc(grant_store: GrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh("h1"))
+    await grant_store.add_refresh_token(_refresh("h1", await _grant_id(grant_store)))
     used_at = datetime(2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
 
     await grant_store.mark_refresh_token_used("h1", used_at)

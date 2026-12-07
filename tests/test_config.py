@@ -28,7 +28,13 @@ from fastapi_oauth_server.config import (
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
 from fastapi_oauth_server.models import AuthorizationCode, serialize_record
 from fastapi_oauth_server.redis_store import RedisBoundStore, RedisClientStore, RedisEphemeralStore, RedisGrantStore
-from fastapi_oauth_server.stores import InMemoryClientStore, InMemoryEphemeralStore, InMemoryGrantStore, code_key
+from fastapi_oauth_server.stores import (
+    ClientStore,
+    InMemoryClientStore,
+    InMemoryEphemeralStore,
+    InMemoryGrantStore,
+    code_key,
+)
 from tests.conftest import ServerKwargs
 
 SECRET = "s" * 32
@@ -317,6 +323,28 @@ def test_validate_config_rejects_store_of_wrong_type(store_argument: str) -> Non
 )
 def test_validate_config_rejects_invalid_lifetimes(lifetimes: LifetimeConfig) -> None:
     _assert_rejected("lifetimes", lifetimes=lifetimes)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "client_store",
+    [
+        InMemoryClientStore(unclaimed_lifetime=timedelta(hours=2)),
+        RedisClientStore(FakeAsyncRedis(), unclaimed_lifetime=timedelta(hours=2)),
+    ],
+)
+def test_validate_config_rejects_client_store_unclaimed_lifetime_differing_from_lifetimes(
+    client_store: ClientStore,
+) -> None:
+    _assert_rejected("unclaimed_lifetime", client_store=client_store)
+
+
+@pytest.mark.unit
+def test_validate_config_accepts_client_store_unclaimed_lifetime_equal_to_lifetimes() -> None:
+    lifetimes = LifetimeConfig(unclaimed_client=timedelta(hours=2))
+    client_store = RedisClientStore(FakeAsyncRedis(), unclaimed_lifetime=timedelta(hours=2))
+
+    assert _build(client_store=client_store, lifetimes=lifetimes).client_store is client_store
 
 
 @pytest.mark.unit

@@ -207,7 +207,7 @@ class SqlGrantStore(GrantStore):
 
     async def delete_grant(self, grant_id: str) -> None: ...
 
-    async def add_refresh_token(self, record: RefreshTokenRecord) -> None: ...
+    async def add_refresh_token(self, record: RefreshTokenRecord) -> None: ...  # no-op when the grant is absent
 
     async def get_refresh_token(self, token_hash: str) -> RefreshTokenRecord | None: ...
 
@@ -284,7 +284,7 @@ ephemeral_store = RedisEphemeralStore("redis://localhost:6379/0", key_prefix="oa
 
 Client store on Redis; secrets are kept only as SHA-256 hashes.
 
-Needs Redis server 6.2 or later and `maxmemory-policy noeviction`; Redis Cluster is not supported. Set `unclaimed_lifetime` to match `LifetimeConfig.unclaimed_client`. The store has no `add`: seed it with `create_client`, which raises `ValueError` for an existing client. `create_client` and `mark_client_claimed` raise `RuntimeError` after 16 conflicting attempts.
+Needs Redis server 6.2 or later and `maxmemory-policy noeviction`; Redis Cluster is not supported. `unclaimed_lifetime` must equal `LifetimeConfig.unclaimed_client`, or the server raises `ValueError` at construction. Each sweep purges at most 100 unclaimed clients. The store has no `add`: seed it with `create_client`, which raises `ValueError` for an existing client. `create_client` and `mark_client_claimed` raise `RuntimeError` after 16 conflicting attempts.
 
 ```python
 from redis.asyncio import Redis
@@ -301,7 +301,7 @@ ephemeral_store = RedisEphemeralStore(redis, key_prefix="oauth:")
 
 Grant and refresh-token store on Redis.
 
-Needs Redis server 6.2 or later and `maxmemory-policy noeviction`, because grants and used refresh tokens must not be evicted; Redis Cluster is not supported. `upsert_grant` and `add_refresh_token` raise `RuntimeError` after 16 conflicting attempts, and `delete_grant` never retries.
+Needs Redis server 6.2 or later and `maxmemory-policy noeviction`, because grants and used refresh tokens must not be evicted; Redis Cluster is not supported. `upsert_grant` and `add_refresh_token` raise `RuntimeError` after 16 conflicting attempts, and `delete_grant` never retries. `add_refresh_token` writes nothing when the grant is absent.
 
 ```python
 from redis.asyncio import Redis

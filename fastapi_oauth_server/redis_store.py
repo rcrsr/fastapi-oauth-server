@@ -2,8 +2,9 @@
 
 Requirements for all three stores: Redis server 6.2 or later (`GETDEL`), and a
 single-node or primary/replica deployment, because Redis Cluster is not supported (the multi-key
-transactions span hash slots). The client and grant stores need `maxmemory-policy noeviction`: they
-keep no TTL on client, grant, and refresh-token keys, and an evicted key silently drops a client, grant, or token.
+transactions span hash slots). Configure `maxmemory-policy noeviction` for all three stores: the client
+and grant stores keep no TTL on client, grant, and refresh-token keys, so an evicted key silently drops a
+client, grant, or token, and the ephemeral store must not lose a key before its TTL.
 
 Every read-modify-write uses `WATCH`/`MULTI`/`EXEC`, never Lua scripts or key scans. Connection
 errors and records that fail to parse propagate; the stores log nothing.
@@ -46,6 +47,7 @@ _T = TypeVar("_T")
 _MAX_TRANSACTION_ATTEMPTS = 16
 _BACKOFF_BASE_SECONDS = 0.001
 _BACKOFF_CAP_SECONDS = 0.032
+_SWEEP_BATCH_SIZE = 100
 
 
 class RedisBoundStore:
@@ -169,7 +171,7 @@ class RedisClientStore(ClientStore, RedisBoundStore):
     `mark_client_claimed` raise `RuntimeError` after 16 conflicting attempts; `delete_client` never retries.
 
     Unclaimed clients older than `unclaimed_lifetime` are purged on a later `create_client`, at most
-    once per sweep interval per instance, from an index sorted by creation time.
+    once per sweep interval per instance and at most 100 per sweep, from an index sorted by creation time.
 
     Example:
         ```python
@@ -303,9 +305,11 @@ class RedisClientStore(ClientStore, RedisBoundStore):
         now = models.utc_now()
         if self._next_sweep is not None and now < self._next_sweep:
             return
+        self._next_sweep = now + self._sweep_interval  # set before the first await so concurrent callers skip the scan
         cutoff = (now - self.unclaimed_lifetime).timestamp()
-        expired = await self._bound().zrangebyscore(self._unclaimed_key(), "-inf", f"({cutoff}")
-        self._next_sweep = now + self._sweep_interval
+        expired = await self._bound().zrangebyscore(
+            self._unclaimed_key(), "-inf", f"({cutoff}", start=0, num=_SWEEP_BATCH_SIZE
+        )
         if not expired:
             return
         from redis.exceptions import WatchError  # deferred: optional dependency
@@ -416,8 +420,9 @@ class RedisGrantStore(GrantStore, RedisBoundStore):
         """Delete the grant, then the refresh tokens it saw, then its tuple pointer. Idempotent.
 
         The grant goes first, with one unconditional `GETDEL`, so revocation and reuse detection always
-        remove it. The call never retries: a refresh token added during the call stays indexed for the
-        next `delete_grant`, and the tuple pointer is removed only while it names this grant.
+        remove it, and a concurrent `add_refresh_token` for the grant either lands before the token
+        index is read or writes nothing. The call never retries: the tuple pointer is removed only while
+        it names this grant.
         """
         text = _as_text(await self._bound().getdel(self._grant_key(grant_id)))
         await self._delete_indexed_refresh_tokens(grant_id)
@@ -445,8 +450,7 @@ class RedisGrantStore(GrantStore, RedisBoundStore):
         from redis.exceptions import WatchError  # deferred: optional dependency
 
         async def build(pipe: "Pipeline") -> None:
-            # Read on the store connection: the pipeline's WATCH already covers any change after this read.
-            if _as_text(await self._bound().get(tuple_key)) != grant_id:
+            if _as_text(await pipe.get(tuple_key)) != grant_id:
                 return
             pipe.multi()
             pipe.delete(tuple_key)
@@ -461,12 +465,17 @@ class RedisGrantStore(GrantStore, RedisBoundStore):
     async def add_refresh_token(self, record: RefreshTokenRecord) -> None:
         """Insert the record, dropping expired tokens of the same grant, in one transaction.
 
+        Writes nothing when the grant is absent, so a token never outlives its grant's deletion.
+
         Raises:
             RuntimeError: If the write still conflicts with concurrent writes after 16 attempts.
         """
         tokens_key = self._grant_tokens_key(record.grant_id)
+        grant_key = self._grant_key(record.grant_id)
 
         async def build(pipe: "Pipeline") -> None:
+            if not await pipe.exists(grant_key):
+                return
             now = models.utc_now()
             expired = [cast("str", _as_text(m)) for m in await pipe.zrangebyscore(tokens_key, "-inf", now.timestamp())]
             expiry = refresh_token_expiry(record)
@@ -477,7 +486,7 @@ class RedisGrantStore(GrantStore, RedisBoundStore):
             pipe.zadd(tokens_key, {record.token_hash: expiry.timestamp()})
             pipe.set(self._refresh_key(record.token_hash), serialize_record(record))
 
-        await self._transaction_retrying([tokens_key], build)
+        await self._transaction_retrying([tokens_key, grant_key], build)
 
     async def get_refresh_token(self, token_hash: str) -> RefreshTokenRecord | None:
         """Return the refresh token record, or None when absent."""
