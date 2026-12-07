@@ -257,11 +257,21 @@ async def test_serve_consent_page_from_configured_issuer_without_reflection(
     consent_http: httpx2.AsyncClient,
 ) -> None:
     response = await consent_http.get("/consent?request_id=%3Cscript%3Ex", headers={"Host": "evil.example"})
+    other = await consent_http.get("/consent?request_id=other", headers={"Host": "other.example"})
 
     assert response.status_code == 200
     assert ISSUER in response.text
-    assert "evil.example" not in response.text
-    assert "<script>x" not in response.text
+    assert response.content == other.content
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_serve_consent_page_with_framing_and_cache_protection(consent_http: httpx2.AsyncClient) -> None:
+    response = await consent_http.get("/consent")
+
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.integration

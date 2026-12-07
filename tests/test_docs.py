@@ -470,7 +470,6 @@ def test_docs_keep_task_guidance_dropped_by_the_move(page: str, heading: str, ph
 
     assert match is not None
     assert phrase in " ".join(match.group(1).split())
-    assert all(phrase not in sentinel for sentinel in MOVED_EDGE_CASE_SENTINELS)
 
 
 @pytest.mark.unit

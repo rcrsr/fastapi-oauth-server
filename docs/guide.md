@@ -322,7 +322,7 @@ A runnable page that does these steps is in [examples/consent_page.py](../exampl
 
 ### CSRF
 
-The decision endpoint authenticates with your `current_user` dependency, usually a session cookie, so a cross-site page could try to post to it. The request id is unguessable and bound to the user at the first details call, but defend the session as well: use `SameSite=Lax` or `SameSite=Strict` cookies, and check an `Origin` header or a CSRF token in `current_user` or in middleware for the decision route. The decision and registration endpoints also refuse any request whose `Content-Type` is not `application/json`, which blocks cross-site forms, but that is not a CSRF defense on its own. The [consent page example](../examples/consent_page.py) sets its session cookie with `SameSite=Lax`.
+The decision endpoint authenticates with your `current_user` dependency, usually a session cookie, so a cross-site page could try to post to it. The request id is unguessable and bound to the user at the first details call, but defend the session as well: use `SameSite=Lax` or `SameSite=Strict` cookies, and check an `Origin` header or a CSRF token in `current_user` or in middleware for the decision route. The decision and registration endpoints also refuse any request whose `Content-Type` is not `application/json`, which blocks cross-site forms, but that is not a CSRF defense on its own. The [consent page example](../examples/consent_page.py) sets its session cookie with `SameSite=Lax`. It also serves the page with `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so another site cannot frame it for clickjacking; do the same on your own consent page.
 
 ### CORS
 

@@ -203,5 +203,12 @@ loadDetails().catch(() => showError("server_error"));
 
 @app.get("/consent", response_class=HTMLResponse)
 async def consent() -> HTMLResponse:
-    """Serve the fixed consent page; no request value is ever rendered into it."""
-    return HTMLResponse(_CONSENT_HTML)
+    """Serve the fixed consent page; no request value is ever rendered into it, and framing is refused."""
+    return HTMLResponse(
+        _CONSENT_HTML,
+        headers={
+            "Content-Security-Policy": "frame-ancestors 'none'",
+            "X-Frame-Options": "DENY",
+            "Cache-Control": "no-store",
+        },
+    )
