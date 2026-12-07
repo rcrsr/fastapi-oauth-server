@@ -44,7 +44,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           # Lead the release notes with the release PR's body, above the generated list.
-          pr="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty')"
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty' || true)"
           notes=()
           if [ -n "$pr" ]; then
             gh pr view "$pr" --json body -q .body > "$RUNNER_TEMP/release-notes.md"
