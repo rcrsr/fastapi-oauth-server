@@ -9,6 +9,8 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - **Stores:** `RedisClientStore` and `RedisGrantStore` keep clients, grants, and refresh tokens in Redis, beside `RedisEphemeralStore`. They need Redis 6.2 or later, the `redis` extra, and `maxmemory-policy noeviction`, and do not support Redis Cluster. ([#15](https://github.com/rcrsr/fastapi-oauth-server/issues/15), [#22](https://github.com/rcrsr/fastapi-oauth-server/pull/22))
