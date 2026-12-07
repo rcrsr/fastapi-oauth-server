@@ -22,14 +22,13 @@ import asyncio
 import importlib.util
 import json
 import logging
-import weakref
-from datetime import datetime, timedelta
+import time
 from typing import TYPE_CHECKING, cast
 
 from fastapi_oauth_server import models
 from fastapi_oauth_server.config import issuer_problem, jwks_url_for, url_problem
 from fastapi_oauth_server.constants import ErrorCode
-from fastapi_oauth_server.crypto import JwkSetError, LoadedKey, decode_jwt, load_jwks, unverified_kid
+from fastapi_oauth_server.crypto import JwkSetError, LoadedKey, decode_jwt, load_jwks, tls_context, unverified_kid
 from fastapi_oauth_server.errors import OAuthError
 from fastapi_oauth_server.models import MAX_ACCESS_TOKEN_BYTES, AccessTokenClaims
 
@@ -38,8 +37,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_KEY_SET_LIFETIME = timedelta(seconds=300)
-_REFRESH_COOLDOWN = timedelta(seconds=30)
+_KEY_SET_LIFETIME = 300.0
+_REFRESH_COOLDOWN = 30.0
 _FETCH_TIMEOUT_SECONDS = 5.0
 _MAX_BODY_BYTES = 16 * 1024
 
@@ -50,6 +49,14 @@ class _FetchError(Exception):
     def __init__(self, kind: str) -> None:
         super().__init__(kind)
         self.kind = kind
+
+
+def _monotonic() -> float:
+    """Return the monotonic clock reading that times the key set lifetime and refresh cooldown.
+
+    Tests replace this function to advance time; claim times use the wall clock instead.
+    """
+    return time.monotonic()
 
 
 def _make_transport() -> "httpx.AsyncBaseTransport | None":
@@ -68,7 +75,8 @@ class JwksVerifier:
     and `nbf` (when present) with no clock leeway, and returns the claims, including extra grant
     claims. It raises `OAuthError` (`temporarily_unavailable`, 503) when no key set is available;
     the calling code must map that error to its `status_code`, because code that treats every
-    exception as a server error answers 500 instead.
+    exception as a server error answers 500 instead. It cannot see revocation: a revoked token
+    stays valid until it expires.
 
     Example:
         verifier = JwksVerifier(issuer="https://auth.example.com", resource="https://api.example.com/mcp")
@@ -94,11 +102,9 @@ class JwksVerifier:
         self._resource = resource
         self._jwks_url = jwks_url_for(issuer)
         self._keys: dict[str, LoadedKey] = {}
-        self._keys_expire_at: datetime | None = None
-        self._last_attempt: datetime | None = None
-        self._flights: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, asyncio.Task[dict[str, LoadedKey] | None]
-        ] = weakref.WeakKeyDictionary()
+        self._keys_expire_at: float | None = None
+        self._last_attempt: float | None = None
+        self._flights: dict[asyncio.AbstractEventLoop, asyncio.Task[dict[str, LoadedKey] | None]] = {}
 
     async def verify(self, token: str) -> AccessTokenClaims | None:
         """Verify an access token.
@@ -136,12 +142,12 @@ class JwksVerifier:
         )
 
     def _held_keys(self) -> dict[str, LoadedKey] | None:
-        if self._keys_expire_at is None or self._keys_expire_at <= models.utc_now():
+        if self._keys_expire_at is None or self._keys_expire_at <= _monotonic():
             return None
         return self._keys
 
     def _cooldown_active(self) -> bool:
-        return self._last_attempt is not None and models.utc_now() < self._last_attempt + _REFRESH_COOLDOWN
+        return self._last_attempt is not None and _monotonic() < self._last_attempt + _REFRESH_COOLDOWN
 
     async def _key_for(self, kid: str) -> LoadedKey | None:
         """Find the key for `kid`, refreshing the key set once when it is unknown and the cooldown allows."""
@@ -163,7 +169,7 @@ class JwksVerifier:
         loop = asyncio.get_running_loop()
         task = self._flights.get(loop)
         if task is None:
-            self._last_attempt = models.utc_now()
+            self._last_attempt = _monotonic()
             task = self._flights[loop] = asyncio.create_task(self._fetch_and_store())
             task.add_done_callback(lambda _done: self._flights.pop(loop, None))
         return await asyncio.shield(task)
@@ -175,8 +181,11 @@ class JwksVerifier:
         except _FetchError as e:
             logger.warning("JWKS fetch from %s failed: %s", self._jwks_url, e.kind)
             return None
+        except Exception as e:
+            logger.warning("JWKS fetch from %s failed: unexpected (%s)", self._jwks_url, type(e).__name__)
+            return None
         self._keys = keys
-        self._keys_expire_at = models.utc_now() + _KEY_SET_LIFETIME
+        self._keys_expire_at = _monotonic() + _KEY_SET_LIFETIME
         return keys
 
     async def _fetch_keys(self) -> dict[str, LoadedKey]:
@@ -198,7 +207,11 @@ class JwksVerifier:
 
         async with (
             httpx.AsyncClient(
-                transport=_make_transport(), follow_redirects=False, timeout=_FETCH_TIMEOUT_SECONDS
+                transport=_make_transport(),
+                follow_redirects=False,
+                trust_env=False,
+                verify=tls_context(),
+                timeout=_FETCH_TIMEOUT_SECONDS,
             ) as client,
             client.stream(
                 "GET", self._jwks_url, headers={"Accept": "application/json", "Accept-Encoding": "identity"}
@@ -220,7 +233,7 @@ def _load_key_set(body: bytes) -> dict[str, LoadedKey]:
     """Parse the response body as JSON, then load its keys; each failure maps to one fixed kind."""
     try:
         document = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+    except (ValueError, RecursionError) as e:
         raise _FetchError("invalid JSON") from e
     try:
         return load_jwks(document)

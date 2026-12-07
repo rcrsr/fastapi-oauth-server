@@ -95,6 +95,8 @@ claims = await verifier.verify(token)  # AccessTokenClaims, or None
 
 It holds a fetched key set for 300 s and fetches at most once every 30 s, including after a failure. A token with an unknown `kid` triggers one refresh when the cooldown allows. When it holds no unexpired key set and cannot fetch one, `verify` raises `OAuthError` with status 503, so it fails closed.
 
+The verifier cannot see revocation: a revoked token stays valid until it expires, so revocation latency equals the access-token lifetime.
+
 Where `verifier.verify` is passed as a verification callable, the calling code must map `OAuthError` to its `status_code` (503); a caller that turns any exception into a 500 hides the fail-closed 503.
 
 ### Machine clients

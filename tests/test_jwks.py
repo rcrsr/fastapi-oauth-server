@@ -14,7 +14,8 @@ from pathlib import Path
 import httpx
 import httpx2
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import FastAPI
 
 from fastapi_oauth_server import ClientRecord, InMemoryClientStore, JwksVerifier, OAuthError, OAuthServer
@@ -37,6 +38,14 @@ ROOT = Path(__file__).resolve().parent.parent
 ISSUER = "https://auth.example.com"
 RESOURCE = "https://api.example.com/mcp"
 JWKS_URL = f"{ISSUER}/oauth/jwks.json"
+
+
+@pytest.fixture(name="frozen_clock")
+def frozen_clock_fixture(frozen_clock: list[datetime], monkeypatch: pytest.MonkeyPatch) -> list[datetime]:
+    """Drive the key set lifetime and cooldown clock from the same instant the claim clock reads."""
+    start = frozen_clock[0]
+    monkeypatch.setattr(jwks_module, "_monotonic", lambda: (frozen_clock[0] - start).total_seconds())
+    return frozen_clock
 
 
 @pytest.fixture(name="rsa_key", scope="module")
@@ -108,6 +117,14 @@ def _segment(value: dict[str, object]) -> str:
 def _forge(header: dict[str, object], claims: dict[str, object], signature: bytes = b"sig") -> str:
     encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=").decode()
     return f"{_segment(header)}.{_segment(claims)}.{encoded_signature}"
+
+
+def _sign_rs256(header: dict[str, object], claims: dict[str, object], signing: LoadedKey) -> str:
+    """Build a token with a valid RS256 signature over an arbitrary header."""
+    signing_input = f"{_segment(header)}.{_segment(claims)}"
+    assert signing.private_key is not None
+    signature = signing.private_key.sign(signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+    return f"{signing_input}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
 
 
 async def _until(predicate: Callable[[], bool]) -> None:
@@ -244,7 +261,7 @@ async def test_verify_returns_none_for_token_failing_signature_or_header_checks(
         ),
         "alg-none": _forge(header | {"alg": "none"}, claims, b""),
         "hs256": _forge(header | {"alg": "HS256"}, claims, hmac.digest(b"k" * 32, b"x", "sha256")),
-        "typ-jwt": _forge(header | {"typ": "JWT"}, claims),
+        "typ-jwt": _sign_rs256(header | {"typ": "JWT"}, claims, signing),
     }
 
     assert await verifier.verify(tokens[case]) is None
@@ -493,6 +510,7 @@ def _jwk_for(signing: LoadedKey) -> dict[str, object]:
         ("duplicate", "duplicate kid"),
         ("empty", "no usable key"),
         ("deep", "invalid JSON"),
+        ("huge-integer", "invalid JSON"),
     ],
 )
 async def test_verify_logs_fixed_failure_kind_for_bad_key_set_document(
@@ -512,6 +530,7 @@ async def test_verify_logs_fixed_failure_kind_for_bad_key_set_document(
         "duplicate": json.dumps({"keys": [jwk, jwk]}).encode(),
         "empty": json.dumps({"keys": []}).encode(),
         "deep": b"[" * 16000,
+        "huge-integer": b"[" + b"1" * 5000 + b"]",
     }
     remote.respond = lambda _request: httpx.Response(200, content=bodies[case])
     token = encode_jwt(_claims(frozen_clock[0]), signing)
@@ -523,6 +542,30 @@ async def test_verify_logs_fixed_failure_kind_for_bad_key_set_document(
     assert [record.args for record in caplog.records if record.name == jwks_module.__name__] == [(JWKS_URL, kind)]
     assert "sentinel-body-marker" not in caplog.text
     assert token not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_verify_logs_exception_type_only_for_unexpected_key_set_failure(
+    remote: _Remote,
+    verifier: JwksVerifier,
+    signing: LoadedKey,
+    frozen_clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def explode(_document: object) -> dict[str, LoadedKey]:
+        raise RuntimeError("sentinel-exception-text")
+
+    monkeypatch.setattr(jwks_module, "load_jwks", explode)
+    token = encode_jwt(_claims(frozen_clock[0]), signing)
+
+    with caplog.at_level(logging.WARNING, logger=jwks_module.__name__):
+        error = await _fetch_failure(verifier, token)
+
+    assert (error.code, error.status_code) == (ErrorCode.TEMPORARILY_UNAVAILABLE, 503)
+    assert [record.args for record in caplog.records] == [(JWKS_URL, "RuntimeError")]
+    assert "sentinel-exception-text" not in caplog.text
 
 
 @pytest.mark.unit
@@ -554,6 +597,22 @@ async def test_verify_recovers_when_fetch_succeeds_after_cooldown(
     frozen_clock[0] += timedelta(seconds=30)
 
     assert await verifier.verify(token) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_verify_raises_when_held_key_set_expired_and_refetch_fails(
+    remote: _Remote, verifier: JwksVerifier, signing: LoadedKey, frozen_clock: list[datetime]
+) -> None:
+    token = encode_jwt(_claims(frozen_clock[0], {"exp": int(frozen_clock[0].timestamp()) + 3600}), signing)
+    assert await verifier.verify(token) is not None
+    remote.respond = _fail_with("404")
+    frozen_clock[0] += timedelta(seconds=301)
+
+    error = await _fetch_failure(verifier, token)
+
+    assert (error.code, error.status_code) == (ErrorCode.TEMPORARILY_UNAVAILABLE, 503)
+    assert len(remote.requests) == 2
 
 
 @pytest.mark.unit
@@ -693,6 +752,22 @@ def test_load_jwks_skips_jwk_with_non_canonical_modulus(
     trailing_bits["n"] = modulus[:-1] + alphabet[alphabet.index(modulus[-1]) + 1]
 
     keys = load_jwks({"keys": [padded, trailing_bits, _jwk(rsa_key)]})
+
+    assert set(keys) == {str(load_signing_key(rsa_key).kid)}
+
+
+def _b64url(value: int, length: int) -> str:
+    return base64.urlsafe_b64encode(value.to_bytes(length, "big")).rstrip(b"=").decode()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("oversize", ["modulus", "exponent"])
+def test_load_jwks_skips_jwk_with_oversize_modulus_or_exponent(
+    oversize: str, rsa_key: rsa.RSAPrivateKey, other_rsa_key: rsa.RSAPrivateKey
+) -> None:
+    changes = {"n": _b64url(1 << 8192, 1025)} if oversize == "modulus" else {"e": _b64url(1 << 32, 5)}
+
+    keys = load_jwks({"keys": [_jwk(other_rsa_key, **changes), _jwk(rsa_key)]})
 
     assert set(keys) == {str(load_signing_key(rsa_key).kid)}
 

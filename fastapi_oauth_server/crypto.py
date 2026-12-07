@@ -10,9 +10,12 @@ import hmac
 import json
 import re
 import secrets
+from functools import cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import ssl
+
     from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 
     SigningKey = str | bytes | RSAPrivateKey
@@ -22,6 +25,8 @@ RS256 = "RS256"
 ACCESS_TOKEN_TYP = "at+jwt"
 HS256_MIN_KEY_BYTES = 32
 RSA_MIN_KEY_BITS = 2048
+_RSA_MAX_MODULUS_BITS = 8192
+_RSA_MAX_EXPONENT_BITS = 32
 
 _PEM_ARMOR_RE = re.compile(r"-----BEGIN ")
 _PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -291,7 +296,8 @@ def load_jwks(document: object) -> dict[str, LoadedKey]:
 
     A JWK is skipped, not rejected, when `kty` is not `RSA`, `alg` is present and not
     `RS256`, `use` is present and not `sig`, `kid` is missing, not a string, or empty,
-    `n` or `e` is not canonical base64url, or the modulus is under `RSA_MIN_KEY_BITS`.
+    `n` or `e` is not canonical base64url, the modulus is under `RSA_MIN_KEY_BITS` or over
+    8192 bits, or the exponent is over 32 bits.
 
     Args:
         document: Decoded JSON document expected to be `{"keys": [...]}`.
@@ -365,9 +371,25 @@ def _parse_rsa_jwk(jwk: object) -> tuple[str, int, int] | None:
         e = int.from_bytes(_b64url_decode(e_text), "big")
     except ValueError:
         return None
-    if n.bit_length() < RSA_MIN_KEY_BITS:
+    if (
+        n.bit_length() < RSA_MIN_KEY_BITS
+        or n.bit_length() > _RSA_MAX_MODULUS_BITS
+        or e.bit_length() > _RSA_MAX_EXPONENT_BITS
+    ):
         return None
     return kid, n, e
+
+
+@cache
+def tls_context() -> "ssl.SSLContext":
+    """Return the TLS context shared by every server-side fetch, built on first use.
+
+    Building one loads the CA bundle, so it is built once instead of per request. It ignores
+    proxy and certificate environment variables.
+    """
+    import httpx  # deferred: the cimd and rs256 extras are optional
+
+    return httpx.create_ssl_context(trust_env=False)
 
 
 def _secret_bytes(key: str | bytes) -> bytes:
