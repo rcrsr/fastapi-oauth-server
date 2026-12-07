@@ -31,7 +31,7 @@ Add extras as needed, for example `pip install "fastapi-oauth-server[redis,cimd,
 import os
 from typing import Annotated
 
-from fastapi import Cookie, FastAPI
+from fastapi import Cookie, Depends, FastAPI
 
 from fastapi_oauth_server import AccessTokenClaims, OAuthServer
 
@@ -53,12 +53,20 @@ app = FastAPI()
 app.include_router(oauth.router)
 
 
+@app.get("/me")
+async def me(claims: Annotated[AccessTokenClaims, Depends(oauth.require_token())]) -> dict[str, str]:
+    """Answer only requests that carry a valid access token for the resource."""
+    return {"sub": claims["sub"], "client_id": claims["client_id"]}
+
+
 async def verify(token: str) -> AccessTokenClaims | None:
     """Return the claims of a valid access token for the resource, or None."""
     return await oauth.verify_access_token(token, resource="https://api.example.com/mcp")
 ```
 
 Five arguments and one `include_router` line. Everything else has a default: in-memory stores, dynamic client registration, one-hour access tokens, and 30-day refresh tokens. See the [quickstart](docs/quickstart.md) for what each argument does.
+
+`/me` answers 401 with a `WWW-Authenticate: Bearer` challenge when the token is missing or invalid. Pass `scopes=[...]` to `require_token` to also require scopes (403 `insufficient_scope` otherwise); see [Protecting routes](docs/guide.md#protecting-routes). `verify` checks a token outside a route dependency, for example as the token check of an MCP endpoint in the same app.
 
 ## Features
 
