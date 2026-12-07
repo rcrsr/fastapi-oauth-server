@@ -41,7 +41,7 @@ The document of a resource (RFC 9728) has these members: `resource` (the configu
 | `code_challenge_method` | yes | `S256` only |
 | `scope` | no | Space-delimited; see the scope rules in the guide |
 | `resource` | when several are configured | One of the configured resources |
-| `state` | no | At most 4,096 characters, returned unchanged; a longer value is refused with `invalid_request` |
+| `state` | no | At most 4,096 characters, returned unchanged; a longer value is refused with `invalid_request` and not echoed |
 
 A failure before the redirect URI is trusted, such as an unknown client or a redirect URI mismatch, renders a fixed HTML error page with status 400 and never redirects. A client that does not hold the `authorization_code` grant (`unauthorized_client`), checked once the redirect URI is validated, also renders a fixed HTML error page with status 400 and never redirects. A later failure redirects to the redirect URI with `error`, `state`, and `iss`. A valid request redirects the browser to `consent_url` with `request_id` added.
 

@@ -296,6 +296,14 @@ async def test_authorize_redirects_invalid_request_for_state_over_the_length_cap
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_authorize_redirect_omits_state_when_state_is_over_the_length_cap(client: httpx2.AsyncClient) -> None:
+    response = await client.get(_AUTHORIZE, params=_query(state="s" * 4097))
+
+    _assert_error_redirect(response, "invalid_request", state=None)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_authorize_accepts_state_at_the_length_cap(client: httpx2.AsyncClient) -> None:
     response = await client.get(_AUTHORIZE, params=_query(state="s" * 4096))
 

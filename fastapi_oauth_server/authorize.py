@@ -409,7 +409,8 @@ def build_authorize_handler(settings: ServerSettings, *, consent_url: str) -> Ca
         try:
             pending = await _validate_request(settings, params, client, requested_uri)
         except _RedirectableError as e:
-            state = params["state"][0] if len(params.get("state", [])) == 1 else None
+            values = params.get("state", [])
+            state = values[0] if len(values) == 1 and len(values[0]) <= _MAX_STATE_LENGTH else None
             return _error_redirect(settings.issuer, target, e.code, state)
         request_id = generate_id()
         await settings.ephemeral_store.set(pending_key(request_id), serialize_record(pending), EPHEMERAL_LIFETIME)
