@@ -11,18 +11,18 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `issuer` | yes | | Issuer URL. HTTPS, or HTTP on `localhost`, `127.0.0.1`, or `[::1]`; no query, fragment, or trailing slash. |
 | `resources` | yes | | Non-empty list of resource URLs tokens may be issued for, without duplicates. |
 | `signing_key` | yes | | HS256 secret of at least 32 bytes, or an RSA private key or PEM of at least 2048 bits (needs the `rs256` extra). |
-| `consent_url` | yes | | URL of your consent page. It may carry a query; the server appends `request_id`. |
-| `current_user` | yes | | FastAPI dependency returning the user id or `None`; `def` or `async def`. |
+| `consent_url` | no | `None` | URL of your consent page. It may carry a query; the server appends `request_id`. Set both or neither. |
+| `current_user` | no | `None` | FastAPI dependency returning the user id or `None`; `def` or `async def`. Set both or neither. |
 | `scopes` | no | `None` | Mapping of scope name to description shown on the consent page. |
 | `client_store` | no | in-memory | A `ClientStore`. |
 | `grant_store` | no | in-memory | A `GrantStore`. |
 | `ephemeral_store` | no | in-memory | An `EphemeralStore`, such as `RedisEphemeralStore`. |
-| `dynamic_registration` | no | `True` | Serve the registration endpoint. |
-| `client_metadata` | no | `None` | A `ClientMetadataConfig` turns on client metadata documents. |
+| `dynamic_registration` | no | `True` | Serve the registration endpoint. Needs `consent_url` and `current_user`; pass `False` for a `client_credentials`-only server. |
+| `client_metadata` | no | `None` | A `ClientMetadataConfig` turns on client metadata documents. Needs `consent_url` and `current_user`. |
 | `lifetimes` | no | `LifetimeConfig()` | Token and client lifetimes. |
 | `normalize_scope` | no | `None` | Async hook that decides scopes. |
-| `approve_registration` | no | `None` | Async hook that accepts or refuses a dynamic registration or a client metadata document client. |
-| `on_grant` | no | `None` | Async hook that adds claims when the user approves. |
+| `approve_registration` | no | `None` | Async hook that accepts or refuses a dynamic registration or a client metadata document client. Needs `dynamic_registration` or `client_metadata`. |
+| `on_grant` | no | `None` | Async hook that adds claims when the user approves. Needs `consent_url` and `current_user`. |
 | `rate_limit` | no | `None` | Async hook called first on every endpoint. |
 | `extra_metadata_paths` | no | `()` | Further paths that serve the metadata document. |
 | `protected_resource_metadata` | no | `False` | Serve an RFC 9728 Protected Resource Metadata document for each resource and name it in guard challenges; see [Protecting routes](#protecting-routes). |
@@ -58,7 +58,7 @@ With a hook, the hook decides whenever `scope` is omitted or carries an unknown 
 
 ### Extras
 
-The required dependencies are `fastapi` and `pydantic`. Everything else sits behind an extra. The package has no release yet, so install from the repository until the first release; the commands below show the names the extras will have on PyPI.
+The required dependencies are `fastapi` and `pydantic`. Everything else sits behind an extra.
 
 | Extra | Install | Enables |
 |-------|---------|---------|
@@ -77,6 +77,7 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 | Client metadata documents | Registration | The client identifier is an HTTPS URL that serves a JSON document. | Off by default; pass `client_metadata=ClientMetadataConfig()`. Clients are public, with authentication method `none`. |
 | Authorization code | Grant | A user approves on your consent page, and the client exchanges the code with PKCE. | A user is present, so tokens carry the user as `sub`. Issues a refresh token when the client holds `refresh_token`. The client selects a resource with `resource`. Needs one to ten redirect URIs. |
 | Client credentials | Grant | A confidential client posts `grant_type=client_credentials` to the token endpoint. | No user is present, and `sub` equals the `client_id`. Never issues a refresh token. The client selects a resource with `resource`, or the only configured one. Needs no redirect URI. Pre-registered only; see [Machine clients](#machine-clients). |
+| Client credentials only | Mode | Leave `consent_url` and `current_user` unset and pass `dynamic_registration=False`; leave `client_metadata`, `on_grant`, and `approve_registration` unset. | The authorize and consent endpoints are not mounted, and the metadata omits the authorization-code fields; see [Protocol](protocol.md#metadata-fields). Only the `client_credentials` grant works. |
 | RS256 signing | Signing | `signing_key` is an RSA key or PEM, and the server serves `{issuer}/oauth/jwks.json`. | Needs the `rs256` extra. Separate services verify against the JWKS and hold no secret. |
 
 For a separate service, prefer an RSA key: the service verifies tokens against `{issuer}/oauth/jwks.json` and holds no secret.
@@ -304,7 +305,7 @@ Mount one router with no prefix:
 app.include_router(oauth.router)
 ```
 
-The router serves the metadata document at the root well-known paths (plus any `extra_metadata_paths`), and every endpoint under `{issuer path}/oauth/`.
+The router serves the metadata document at the root well-known paths (plus any `extra_metadata_paths`), and its endpoints under `{issuer path}/oauth/`. The authorize and consent endpoints are mounted only when `consent_url` and `current_user` are set; see [Modes and registration paths](#modes-and-registration-paths).
 
 The library guarantees that the `scope` claim of an access token is one space-delimited string. A resource server that receives the verified claims as an `auth_context` mapping reads the granted scopes like this:
 
@@ -316,7 +317,7 @@ The library does not import `fastapi-mcp-router`. Connect them with plain values
 
 ### Responses the framework owns
 
-Starlette builds some responses itself, so the package's invariants do not cover them: a wrong method such as `GET /oauth/token` returns Starlette's 405 with a `{"detail": ...}` body rather than `error` and `error_description`, and a request with a trailing slash such as `/oauth/authorize/` gets Starlette's 307 redirect whose `Location` is built from the `Host` header. Create the application with `FastAPI(redirect_slashes=False)` so the redirect is never sent and the path answers 404.
+Starlette builds some responses itself, so the package's invariants do not cover them: a wrong method such as `GET /oauth/token` returns Starlette's 405 with a `{"detail": ...}` body rather than `error` and `error_description`, and a request with a trailing slash such as `/oauth/authorize/` answers 404 with no redirect, because the server registers a 404 route for each trailing-slash twin, so no `Location` is built from the `Host` header. An app route added at a trailing-slash twin path after `include_router` is shadowed by that 404.
 
 ## Consent page
 

@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx2
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 
 from fastapi_oauth_server import (
     ClientRecord,
@@ -739,6 +740,49 @@ async def test_register_hook_raising_oauth_error_returns_its_code(
 
     _assert_error(response, 400, ErrorCode.INVALID_CLIENT_METADATA)
     assert clients.created == []
+
+
+_SPOOFED_HEADERS = {
+    "host": "evil.example",
+    "x-forwarded-host": "evil.example",
+    "x-forwarded-proto": "http",
+    "x-forwarded-port": "6666",
+}
+
+
+def _slash_twin(path: str) -> str:
+    return path[:-1] if path.endswith("/") else f"{path}/"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_trailing_slash_twins_answer_plain_404_without_redirect(
+    build: Callable[..., tuple[OAuthServer, httpx2.AsyncClient]],
+) -> None:
+    server, http = build(
+        issuer="https://auth.example.com/tenant",
+        extra_metadata_paths=("/meta/",),
+        protected_resource_metadata=True,
+    )
+    routes = [route for route in server.router.routes if isinstance(route, APIRoute)]
+    served = {route.path for route in routes if route.endpoint.__name__ != "not_found"}
+    real = {path.replace("{request_id}", "rid") for path in served}
+    twins = {_slash_twin(path).replace("{request_id}", "rid") for path in served if path != "/"} - real
+    app = FastAPI()
+    assert app.router.redirect_slashes is True
+
+    twin_responses = [
+        (path, method, await http.request(method, path, headers=_SPOOFED_HEADERS))
+        for path in sorted(twins)
+        for method in ("GET", "POST")
+    ]
+    real_responses = {path: await http.get(path, headers=_SPOOFED_HEADERS) for path in sorted(real)}
+
+    assert len(twins) >= 8
+    assert [(p, m, r.status_code) for p, m, r in twin_responses if r.status_code != 404] == []
+    assert [(p, m) for p, m, r in twin_responses if "location" in r.headers] == []
+    assert all(r.json() == {"detail": "Not Found"} for _, _, r in twin_responses)
+    assert [p for p, r in real_responses.items() if r.status_code == 404 and r.json() == {"detail": "Not Found"}] == []
 
 
 @pytest.mark.unit

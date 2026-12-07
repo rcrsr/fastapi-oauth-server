@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 RouteHandler = Callable[[Request], Awaitable[Response]]
 
 
+_ALL_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"})
+
+
 class _JsonErrorRoute(APIRoute):
     """A route whose OAuth errors, including those raised by dependencies, render as JSON errors.
 
@@ -83,8 +86,8 @@ class OAuthServer:
         issuer: str,
         resources: Sequence[str],
         signing_key: "str | bytes | RSAPrivateKey",
-        consent_url: str,
-        current_user: Callable[..., str | None] | Callable[..., Awaitable[str | None]],
+        consent_url: str | None = None,
+        current_user: Callable[..., str | None] | Callable[..., Awaitable[str | None]] | None = None,
         scopes: Mapping[str, str] | None = None,
         client_store: ClientStore | None = None,
         grant_store: GrantStore | None = None,
@@ -105,7 +108,8 @@ class OAuthServer:
             issuer: Issuer URL; HTTPS, or HTTP on a loopback host; no query, fragment, or trailing slash.
             resources: Accepted resource URLs.
             signing_key: HS256 secret, or an RSA private key or PEM (needs the `rs256` extra).
-            consent_url: Consent page URL.
+            consent_url: Consent page URL. Set with `current_user` to serve the authorization code
+                flow; leave both None for a `client_credentials`-only server.
             current_user: FastAPI dependency returning the user id or None; `def` or `async def`.
             scopes: Scope names mapped to descriptions. An empty mapping counts as configured: a
                 `client_credentials` client without a registered scope then has an empty ceiling and
@@ -122,14 +126,17 @@ class OAuthServer:
                 invalid_client (invalid_request with status 404 on the consent details and decision
                 routes), dropping the hook's status and headers; token_endpoint_auth_method is
                 protected there too. Tell the paths apart by client_id (an HTTPS document URL vs an
-                opaque generated id).
+                opaque generated id). Needs dynamic_registration or client_metadata.
             on_grant: Optional async grant hook.
             rate_limit: Optional async hook called first on every endpoint.
             extra_metadata_paths: Additional paths that serve the metadata document.
             protected_resource_metadata: Serve RFC 9728 metadata per resource and name it in guard challenges.
 
         Raises:
-            ValueError: If an argument is invalid; the message names the argument.
+            ValueError: If an argument is invalid, if `consent_url` and `current_user` are not set
+                together, if `dynamic_registration`, `client_metadata`, or `on_grant` is used without them,
+                or if `approve_registration` is set while both `dynamic_registration` is False and
+                `client_metadata` is None; the message names the argument.
         """
         self.settings: ServerSettings = validate_config(
             issuer=issuer,
@@ -162,6 +169,7 @@ class OAuthServer:
         self._add_consent_routes()
         self._add_token_routes()
         self._add_jwks_route()
+        self._add_slash_twin_routes()
 
     @property
     def router(self) -> APIRouter:
@@ -198,6 +206,21 @@ class OAuthServer:
                 return _render_error(OAuthError(ErrorCode.SERVER_ERROR, 500), error_as_page)
 
         self._router.add_api_route(path, route, methods=list(methods), include_in_schema=False)
+
+    def _add_slash_twin_routes(self) -> None:
+        """Answer each served path's trailing-slash twin with a plain 404 for every method.
+
+        Registered after the real routes so they win, and so the app's own redirect_slashes
+        never builds a redirect from the request's Host header.
+        """
+        served = {route.path for route in self._router.routes if isinstance(route, APIRoute)}
+        twins = {path[:-1] if path.endswith("/") else f"{path}/" for path in served if path != "/"} - served
+
+        async def not_found() -> Response:
+            raise StarletteHTTPException(status_code=404)
+
+        for twin in sorted(twins):
+            self._router.add_api_route(twin, not_found, methods=sorted(_ALL_METHODS), include_in_schema=False)
 
     async def _check_rate_limit(self, request: Request, endpoint: Endpoint) -> None:
         rate_limit = self.settings.rate_limit
@@ -238,11 +261,14 @@ class OAuthServer:
         )
 
     def _add_authorize_routes(self) -> None:
+        flow = self.settings.authorization_code_flow
+        if flow is None:
+            return
         self._add_route(
-            urlsplit(self.settings.authorize_url).path,
+            urlsplit(flow.authorize_url).path,
             Endpoint.AUTHORIZE,
             ["GET"],
-            build_authorize_handler(self.settings),
+            build_authorize_handler(self.settings, consent_url=flow.consent_url),
             error_as_page=True,
         )
 
@@ -341,17 +367,21 @@ class OAuthServer:
         `current_user` with its own sub-dependencies.
         """
         settings = self.settings
+        flow = settings.authorization_code_flow
+        if flow is None:
+            return
+        current_user = flow.current_user
         details = build_consent_details_handler(settings)
         decide = build_consent_decision_handler(settings)
 
         async def rate_limit(request: Request) -> None:
             await self._check_rate_limit(request, Endpoint.CONSENT)
 
-        async def route(request_id: str, user: Annotated[object, Depends(settings.current_user)]) -> Response:
+        async def route(request_id: str, user: Annotated[object, Depends(current_user)]) -> Response:
             return await details(request_id, user)
 
         self._router.add_api_route(
-            f"{urlsplit(settings.consent_details_base_url).path}{{request_id}}",
+            f"{urlsplit(flow.consent_details_base_url).path}{{request_id}}",
             route,
             methods=["GET"],
             dependencies=[Depends(rate_limit)],
@@ -359,11 +389,11 @@ class OAuthServer:
             include_in_schema=False,
         )
 
-        async def decision_route(request: Request, user: Annotated[object, Depends(settings.current_user)]) -> Response:
+        async def decision_route(request: Request, user: Annotated[object, Depends(current_user)]) -> Response:
             return await decide(request, user)
 
         self._router.add_api_route(
-            urlsplit(settings.decision_url).path,
+            urlsplit(flow.decision_url).path,
             decision_route,
             methods=["POST"],
             dependencies=[Depends(rate_limit)],

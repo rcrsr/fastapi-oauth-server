@@ -2,7 +2,7 @@
 
 Run an OAuth 2.1 authorization server inside a FastAPI app. The server needs five arguments and one `include_router` line. Everything else has a default: in-memory stores, dynamic client registration, one-hour access tokens, and 30-day refresh tokens.
 
-The package has no release yet: install it from the repository (for example `pip install git+https://github.com/rcrsr/fastapi-oauth-server`) until the first release. Then set `OAUTH_SIGNING_KEY` to a secret of at least 32 bytes:
+Install the package with `pip install fastapi-oauth-server`, then set `OAUTH_SIGNING_KEY` to a secret of at least 32 bytes:
 
 ```bash
 pip install fastapi-oauth-server

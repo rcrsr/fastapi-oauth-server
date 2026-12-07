@@ -128,3 +128,14 @@ def test_import_only_exported_names_in_example() -> None:
     assert not {m for m in plain_imports if m.split(".")[0] == "fastapi_oauth_server"}
     assert imported
     assert imported <= set(fastapi_oauth_server.__all__)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_serve_metadata_without_authorization_endpoint(http: httpx2.AsyncClient) -> None:
+    metadata = await http.get("/.well-known/oauth-authorization-server")
+    authorize = await http.get("/oauth/authorize")
+
+    assert metadata.status_code == 200
+    assert "authorization_endpoint" not in metadata.json()
+    assert authorize.status_code == 404

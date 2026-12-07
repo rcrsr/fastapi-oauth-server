@@ -56,7 +56,8 @@ ApproveRegistrationHook = Callable[[ClientRecord], Awaitable[ClientRecord | bool
 """Async hook deciding a dynamic registration or a client metadata document client (on every resolution of
 the latter): the would-be client in, the decision out.
 
-The hook runs on both paths: dynamic registration and Client ID Metadata Document clients. Tell the paths apart by
+The hook runs on both paths: dynamic registration and Client ID Metadata Document clients; it needs
+`dynamic_registration` or `client_metadata`. Tell the paths apart by
 `client_id`: an HTTPS document URL for a document client, an opaque generated id for a registered one.
 
 True accepts the client as is, False refuses it with `invalid_client_metadata`, and a `ClientRecord`
@@ -171,15 +172,32 @@ class _FrozenMapping(Mapping[str, str]):
 
 
 @dataclass(frozen=True)
+class AuthorizationCodeSettings:
+    """Settings of the authorization code flow, present only when the flow is on.
+
+    Attributes:
+        consent_url: Consent page URL.
+        current_user: FastAPI dependency returning the user id or None.
+        authorize_url: Authorization endpoint URL.
+        consent_details_base_url: Base URL of pending-request details; the request id is appended.
+        decision_url: Consent decision endpoint URL.
+    """
+
+    consent_url: str
+    current_user: Callable[..., object]
+    authorize_url: str
+    consent_details_base_url: str
+    decision_url: str
+
+
+@dataclass(frozen=True)
 class ServerSettings:
     """Validated, immutable settings that `validate_config` returns.
 
     Attributes:
         issuer: Issuer URL as configured.
         issuer_path: Path of the issuer URL, empty when it has none.
-        authorize_url: Authorization endpoint URL.
-        consent_details_base_url: Base URL of pending-request details; the request id is appended.
-        decision_url: Consent decision endpoint URL.
+        authorization_code_flow: Authorization code flow settings, None when the flow is off.
         token_url: Token endpoint URL.
         register_url: Registration endpoint URL, None when dynamic registration is off.
         revoke_url: Revocation endpoint URL.
@@ -195,8 +213,6 @@ class ServerSettings:
         client_metadata: Client metadata document settings, None when documents are off.
         scopes: Scope names mapped to descriptions, or None.
         resources: Accepted resource URLs.
-        consent_url: Consent page URL.
-        current_user: FastAPI dependency returning the user id or None.
         normalize_scope: Optional scope hook.
         approve_registration: Optional hook that runs on dynamic registration and on every resolution of a
             Client ID Metadata Document client; refusing a document client answers invalid_client
@@ -211,9 +227,7 @@ class ServerSettings:
 
     issuer: str
     issuer_path: str
-    authorize_url: str
-    consent_details_base_url: str
-    decision_url: str
+    authorization_code_flow: AuthorizationCodeSettings | None
     token_url: str
     register_url: str | None
     revoke_url: str
@@ -227,8 +241,6 @@ class ServerSettings:
     client_metadata: ClientMetadataConfig | None
     scopes: Mapping[str, str] | None
     resources: tuple[str, ...]
-    consent_url: str
-    current_user: Callable[..., object]
     normalize_scope: NormalizeScopeHook | None
     approve_registration: ApproveRegistrationHook | None
     on_grant: OnGrantHook | None
@@ -262,8 +274,8 @@ def validate_config(
     issuer: str,
     resources: Sequence[str],
     signing_key: "SigningKey",
-    consent_url: str,
-    current_user: Callable[..., object],
+    consent_url: str | None = None,
+    current_user: Callable[..., object] | None = None,
     scopes: Mapping[str, str] | None = None,
     client_store: ClientStore | None = None,
     grant_store: GrantStore | None = None,
@@ -288,7 +300,8 @@ def validate_config(
         issuer: Issuer URL; HTTPS, or HTTP on a loopback host; no query, fragment, or trailing slash.
         resources: Accepted resource URLs; non-empty, without duplicates.
         signing_key: HS256 secret (at least 32 bytes), or an RSA private key or PEM (at least 2048 bits).
-        consent_url: Consent page URL; may carry a query.
+        consent_url: Consent page URL; may carry a query. With `current_user`, turns the authorization
+            code flow on; both None gives a `client_credentials`-only server.
         current_user: FastAPI dependency returning a user id or None; sync or async.
         scopes: Scope names mapped to descriptions.
         client_store: Client store, in-memory when None.
@@ -302,7 +315,8 @@ def validate_config(
             of a Client ID Metadata Document client. A document-path refusal answers invalid_client
             (invalid_request with status 404 on the consent details and decision routes), dropping the hook's
             status and headers; token_endpoint_auth_method is protected there too. Tell the paths apart by
-            client_id (an HTTPS document URL vs an opaque generated id).
+            client_id (an HTTPS document URL vs an opaque generated id). Needs dynamic_registration or
+            client_metadata.
         on_grant: Optional async grant hook.
         rate_limit: Optional async rate-limit hook.
         extra_metadata_paths: Additional metadata paths to serve.
@@ -314,8 +328,11 @@ def validate_config(
         The frozen settings.
 
     Raises:
-        ValueError: If any argument is invalid or a required extra is missing; the message
-            names the argument and never includes the signing key.
+        ValueError: If any argument is invalid or a required extra is missing, if only one of
+            `consent_url` and `current_user` is set, if `dynamic_registration`, `client_metadata`, or
+            `on_grant` is used without them, or if `approve_registration` is set while both
+            `dynamic_registration` is False and `client_metadata` is None; the message names the
+            argument and never includes the signing key.
     """
     lifetime_config = lifetimes if lifetimes is not None else LifetimeConfig()
     try:
@@ -327,7 +344,19 @@ def validate_config(
     key_or_problem = _load_signing_key(signing_key)
     key_problem = key_or_problem if isinstance(key_or_problem, str) else None
     standard_paths = _standard_metadata_paths(issuer_path)
-    routes = _endpoint_routes(base, dynamic_registration, algorithm)
+    authorize_base = f"{issuer}{_ENDPOINT_PREFIX}/authorize"
+    flow = (
+        AuthorizationCodeSettings(
+            consent_url=consent_url,
+            current_user=current_user,
+            authorize_url=authorize_base,
+            consent_details_base_url=f"{authorize_base}/requests/",
+            decision_url=f"{authorize_base}/decision",
+        )
+        if consent_url is not None and current_user is not None
+        else None
+    )
+    routes = _endpoint_routes(base, flow is not None, dynamic_registration, algorithm)
     resource_urls: dict[str, str] = {}
     if protected_resource_metadata and _resources_problem(resources) is None:
         resource_urls = {resource: _resource_metadata_url(resource) for resource in resources}
@@ -336,8 +365,7 @@ def validate_config(
             lambda: _issuer_problem(issuer),
             lambda: _resources_problem(resources),
             lambda: key_problem,
-            lambda: _url_problem("consent_url", consent_url, allow_query=True),
-            lambda: None if callable(current_user) else "current_user must be callable",
+            lambda: _flow_problem(consent_url, current_user, dynamic_registration, client_metadata, on_grant),
             lambda: _scopes_problem(scopes),
             lambda: _store_problem("client_store", client_store, ClientStore),
             lambda: _store_problem("grant_store", grant_store, GrantStore),
@@ -346,7 +374,7 @@ def validate_config(
             lambda: _lifetimes_problem(lifetimes),
             lambda: _client_metadata_problem(client_metadata),
             lambda: _hook_problem("normalize_scope", normalize_scope),
-            lambda: _hook_problem("approve_registration", approve_registration),
+            lambda: _approve_registration_problem(approve_registration, dynamic_registration, client_metadata),
             lambda: _on_grant_problem(on_grant),
             lambda: _hook_problem("rate_limit", rate_limit),
             lambda: _resource_metadata_problem(resources) if protected_resource_metadata else None,
@@ -360,9 +388,7 @@ def validate_config(
     return ServerSettings(
         issuer=issuer,
         issuer_path=issuer_path,
-        authorize_url=f"{issuer}{_ENDPOINT_PREFIX}/authorize",
-        consent_details_base_url=f"{issuer}{_ENDPOINT_PREFIX}/authorize/requests/",
-        decision_url=f"{issuer}{_ENDPOINT_PREFIX}/authorize/decision",
+        authorization_code_flow=flow,
         token_url=f"{issuer}{_ENDPOINT_PREFIX}/token",
         register_url=f"{issuer}{_ENDPOINT_PREFIX}/register" if dynamic_registration else None,
         revoke_url=f"{issuer}{_ENDPOINT_PREFIX}/revoke",
@@ -380,8 +406,6 @@ def validate_config(
         client_metadata=client_metadata,
         scopes=dict(scopes) if scopes is not None else None,
         resources=tuple(resources),
-        consent_url=consent_url,
-        current_user=current_user,
         normalize_scope=normalize_scope,
         approve_registration=approve_registration,
         on_grant=on_grant,
@@ -430,8 +454,39 @@ def _standard_metadata_paths(issuer_path: str) -> tuple[str, ...]:
     return paths
 
 
-def _endpoint_routes(base: str, dynamic_registration: bool, algorithm: str) -> tuple[str, ...]:
-    routes = [f"{base}/authorize", f"{base}/authorize/requests/{{request_id}}", f"{base}/authorize/decision"]
+def _flow_problem(
+    consent_url: object,
+    current_user: object,
+    dynamic_registration: bool,
+    client_metadata: object,
+    on_grant: object,
+) -> str | None:
+    """Return a problem with the authorization code flow arguments, or None; None for both means the flow is off."""
+    if consent_url is None and current_user is None:
+        if dynamic_registration:
+            return (
+                "dynamic_registration needs consent_url and current_user; "
+                "pass dynamic_registration=False for a client_credentials-only server"
+            )
+        if client_metadata is not None:
+            return "client_metadata needs consent_url and current_user"
+        return "on_grant needs consent_url and current_user" if on_grant is not None else None
+    if current_user is None:
+        return "current_user is required when consent_url is set"
+    if consent_url is None:
+        return "consent_url is required when current_user is set"
+    return _first_problem(
+        (
+            lambda: _url_problem("consent_url", consent_url, allow_query=True),
+            lambda: None if callable(current_user) else "current_user must be callable",
+        )
+    )
+
+
+def _endpoint_routes(base: str, flow_on: bool, dynamic_registration: bool, algorithm: str) -> tuple[str, ...]:
+    routes: list[str] = []
+    if flow_on:
+        routes += [f"{base}/authorize", f"{base}/authorize/requests/{{request_id}}", f"{base}/authorize/decision"]
     routes += [f"{base}/token", f"{base}/revoke"]
     if dynamic_registration:
         routes.append(f"{base}/register")
@@ -608,6 +663,16 @@ def _hook_problem(name: str, hook: object) -> str | None:
     if inspect.iscoroutinefunction(hook) or (callable(hook) and inspect.iscoroutinefunction(type(hook).__call__)):
         return None
     return f"{name} must be an async def callable"
+
+
+def _approve_registration_problem(hook: object, dynamic_registration: bool, client_metadata: object) -> str | None:
+    """Return a problem with `approve_registration`, or None; the hook needs a path that runs it."""
+    problem = _hook_problem("approve_registration", hook)
+    if problem is not None or hook is None:
+        return problem
+    if not dynamic_registration and client_metadata is None:
+        return "approve_registration needs dynamic_registration or client_metadata"
+    return None
 
 
 def _on_grant_problem(hook: object) -> str | None:

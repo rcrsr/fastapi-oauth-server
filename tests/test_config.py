@@ -179,7 +179,8 @@ def test_validate_config_rejects_non_ascii_issuer() -> None:
 def test_validate_config_accepts_non_ascii_consent_url() -> None:
     settings = _build(consent_url="https://app.example.com/同意")
 
-    assert settings.consent_url == "https://app.example.com/同意"
+    assert settings.authorization_code_flow is not None
+    assert settings.authorization_code_flow.consent_url == "https://app.example.com/同意"
 
 
 @pytest.mark.unit
@@ -263,7 +264,10 @@ def test_validate_config_rejects_invalid_consent_url(consent_url: str) -> None:
 
 @pytest.mark.unit
 def test_validate_config_accepts_consent_url_with_query() -> None:
-    assert _build(consent_url="https://app.example.com/consent?a=1").consent_url.endswith("?a=1")
+    flow = _build(consent_url="https://app.example.com/consent?a=1").authorization_code_flow
+
+    assert flow is not None
+    assert flow.consent_url.endswith("?a=1")
 
 
 @pytest.mark.unit
@@ -276,7 +280,10 @@ def test_validate_config_accepts_sync_current_user() -> None:
     def sync_user() -> str | None:
         return None
 
-    assert _build(current_user=sync_user).current_user is sync_user
+    flow = _build(current_user=sync_user).authorization_code_flow
+
+    assert flow is not None
+    assert flow.current_user is sync_user
 
 
 @pytest.mark.unit
@@ -344,6 +351,42 @@ def test_validate_config_accepts_tightened_client_metadata() -> None:
 @pytest.mark.parametrize("hook", ["normalize_scope", "approve_registration", "on_grant", "rate_limit"])
 def test_validate_config_refuses_sync_hook(hook: str) -> None:
     _assert_rejected(hook, **{hook: _sync_hook})
+
+
+_APPROVE_NEEDS = "approve_registration needs dynamic_registration or client_metadata"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"dynamic_registration": False},
+        {"dynamic_registration": False, "consent_url": None, "current_user": None},
+    ],
+    ids=["flow_on", "flow_off"],
+)
+def test_approve_registration_without_registration_path_is_rejected_at_construction(
+    overrides: dict[str, object],
+) -> None:
+    exc_info = _assert_rejected("approve_registration", approve_registration=_async_hook, **overrides)
+
+    assert str(exc_info.value) == _APPROVE_NEEDS
+
+
+@pytest.mark.unit
+def test_approve_registration_with_client_metadata_fetch_is_accepted() -> None:
+    config = ClientMetadataConfig(fetch=_async_hook)
+
+    settings = _build(dynamic_registration=False, client_metadata=config, approve_registration=_async_hook)
+
+    assert settings.approve_registration is _async_hook
+
+
+@pytest.mark.unit
+def test_approve_registration_sync_hook_reports_type_problem_first() -> None:
+    exc_info = _assert_rejected("approve_registration", approve_registration=_sync_hook, dynamic_registration=False)
+
+    assert str(exc_info.value) == "approve_registration must be an async def callable"
 
 
 @pytest.mark.unit
@@ -562,9 +605,13 @@ def test_validate_config_derives_urls_and_paths_for_issuer_without_path() -> Non
     settings = _build()
 
     assert settings.issuer_path == ""
-    assert settings.authorize_url == "https://auth.example.com/oauth/authorize"
-    assert settings.consent_details_base_url == "https://auth.example.com/oauth/authorize/requests/"
-    assert settings.decision_url == "https://auth.example.com/oauth/authorize/decision"
+    assert settings.authorization_code_flow is not None
+    assert settings.authorization_code_flow.authorize_url == "https://auth.example.com/oauth/authorize"
+    assert (
+        settings.authorization_code_flow.consent_details_base_url
+        == "https://auth.example.com/oauth/authorize/requests/"
+    )
+    assert settings.authorization_code_flow.decision_url == "https://auth.example.com/oauth/authorize/decision"
     assert settings.token_url == "https://auth.example.com/oauth/token"
     assert settings.register_url == "https://auth.example.com/oauth/register"
     assert settings.revoke_url == "https://auth.example.com/oauth/revoke"
@@ -580,7 +627,8 @@ def test_validate_config_derives_urls_and_paths_for_issuer_with_path() -> None:
     settings = _build(issuer="https://auth.example.com/tenant1", extra_metadata_paths=["/custom"])
 
     assert settings.issuer_path == "/tenant1"
-    assert settings.authorize_url == "https://auth.example.com/tenant1/oauth/authorize"
+    assert settings.authorization_code_flow is not None
+    assert settings.authorization_code_flow.authorize_url == "https://auth.example.com/tenant1/oauth/authorize"
     assert settings.token_url == "https://auth.example.com/tenant1/oauth/token"
     assert settings.metadata_paths == (
         "/.well-known/oauth-authorization-server/tenant1",
@@ -965,3 +1013,57 @@ def test_validate_scope_list_returns_tuple_of_valid_tokens() -> None:
 def test_validate_scope_list_rejects_invalid_value_naming_scopes(scopes: object) -> None:
     with pytest.raises(ValueError, match="scopes"):
         validate_scope_list(scopes)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"current_user": None}, "current_user is required when consent_url is set"),
+        ({"consent_url": None}, "consent_url is required when current_user is set"),
+        (
+            {"consent_url": None, "current_user": None},
+            "dynamic_registration needs consent_url and current_user; "
+            "pass dynamic_registration=False for a client_credentials-only server",
+        ),
+        (
+            {
+                "consent_url": None,
+                "current_user": None,
+                "dynamic_registration": False,
+                "client_metadata": ClientMetadataConfig(fetch=_async_hook),
+            },
+            "client_metadata needs consent_url and current_user",
+        ),
+        (
+            {"consent_url": None, "current_user": None, "dynamic_registration": False, "on_grant": _async_hook},
+            "on_grant needs consent_url and current_user",
+        ),
+    ],
+)
+def test_validate_config_rejects_partial_or_dependent_flow_arguments(
+    overrides: dict[str, object], message: str
+) -> None:
+    exc_info = _assert_rejected(message.split(" ")[0], **overrides)
+
+    assert str(exc_info.value) == message
+
+
+@pytest.mark.unit
+def test_validate_config_accepts_client_credentials_only_configuration() -> None:
+    settings = _build(consent_url=None, current_user=None, dynamic_registration=False)
+
+    assert settings.authorization_code_flow is None
+
+
+@pytest.mark.unit
+def test_validate_config_sets_all_authorization_fields_when_flow_on() -> None:
+    settings = _build()
+
+    flow = settings.authorization_code_flow
+    assert flow is not None
+    assert flow.consent_url == "https://app.example.com/consent"
+    assert flow.current_user is _current_user
+    assert flow.authorize_url == "https://auth.example.com/oauth/authorize"
+    assert flow.consent_details_base_url == "https://auth.example.com/oauth/authorize/requests/"
+    assert flow.decision_url == "https://auth.example.com/oauth/authorize/decision"

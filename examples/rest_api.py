@@ -35,17 +35,10 @@ clients.add(
 )
 
 
-async def no_interactive_user() -> str | None:
-    """Return no user: only machine clients use this server."""
-    return None
-
-
 oauth = OAuthServer(
     issuer=ISSUER,
     resources=[RESOURCE],
     signing_key=os.environ["REST_API_SIGNING_KEY"],
-    consent_url="https://app.example.com/consent",
-    current_user=no_interactive_user,
     scopes={"read": "Read items", "write": "Change items"},
     client_store=clients,
     dynamic_registration=False,
