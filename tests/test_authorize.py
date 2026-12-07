@@ -287,7 +287,7 @@ async def test_authorize_redirect_omits_state_when_state_is_duplicated(client: h
 async def test_authorize_redirects_invalid_request_for_state_over_the_length_cap(
     client: httpx2.AsyncClient, ephemeral: _TrackingEphemeralStore
 ) -> None:
-    response = await client.get(_AUTHORIZE, params=_query(state="s" * 513))
+    response = await client.get(_AUTHORIZE, params=_query(state="s" * 4097))
 
     assert response.status_code == 302
     assert parse_qs(urlsplit(response.headers["location"]).query)["error"] == ["invalid_request"]
@@ -297,7 +297,7 @@ async def test_authorize_redirects_invalid_request_for_state_over_the_length_cap
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_authorize_accepts_state_at_the_length_cap(client: httpx2.AsyncClient) -> None:
-    response = await client.get(_AUTHORIZE, params=_query(state="s" * 512))
+    response = await client.get(_AUTHORIZE, params=_query(state="s" * 4096))
 
     assert response.status_code == 302
     assert "error" not in parse_qs(urlsplit(response.headers["location"]).query)
@@ -1306,6 +1306,17 @@ async def test_decision_redirect_round_trips_state_with_reserved_characters(
     url = (await _decide(client, request_id, approved=approved)).json()["redirect_url"]
 
     assert "#" not in url
+    assert parse_qs(urlsplit(url).query)["state"] == [state]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_redirect_round_trips_long_state(client: httpx2.AsyncClient) -> None:
+    state = "Ab3-_" * 280
+    request_id = await _bound_request(client, state=state)
+
+    url = (await _decide(client, request_id)).json()["redirect_url"]
+
     assert parse_qs(urlsplit(url).query)["state"] == [state]
 
 

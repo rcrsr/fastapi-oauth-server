@@ -61,7 +61,7 @@ from fastapi_oauth_server.stores import MIN_EPHEMERAL_TTL, binding_key, code_key
 logger = logging.getLogger(__name__)
 
 _MAX_WARNED_SCOPES = 1000
-_MAX_STATE_LENGTH = 512
+_MAX_STATE_LENGTH = 4096
 _RESERVED_HOOK_NAMES = frozenset(
     {
         "iss",
