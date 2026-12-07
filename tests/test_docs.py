@@ -221,7 +221,7 @@ def test_quickstart_page_is_unchanged_from_the_pinned_digest() -> None:
 
 @pytest.mark.unit
 def test_readme_first_paragraph_names_rest_apis_and_mcp_clients() -> None:
-    paragraph = re.search(r"^# .*?\n\n(.+?)\n\n", _read("README.md"), flags=re.DOTALL)
+    paragraph = re.search(r"^# .*?\n\n(?:\[!\[.*?\n\n)?(.+?)\n\n", _read("README.md"), flags=re.DOTALL)
 
     assert paragraph is not None
     assert "REST APIs" in paragraph.group(1)
