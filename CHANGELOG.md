@@ -9,6 +9,8 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-06
+
 ### Added
 
 - **Hooks:** `approve_registration` can return an amended `ClientRecord`, and a `scope` it sets becomes the client's scope ceiling and appears in the registration response; when `scopes` is configured, a `scope` outside it fails with `server_error`. ([#5](https://github.com/rcrsr/fastapi-oauth-server/pull/5))
