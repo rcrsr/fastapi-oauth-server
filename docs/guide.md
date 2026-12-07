@@ -335,6 +335,10 @@ The decision endpoint authenticates with your `current_user` dependency, usually
 
 The library adds no CORS headers. Serve your consent page from the same origin as the issuer when you can. If the page lives on another origin, add `CORSMiddleware` with that exact origin and `allow_credentials=True`, limited to the details and decision paths; never combine a wildcard origin with credentials. Browser-based MCP clients also need CORS on the metadata, registration, and token endpoints.
 
+## Conformance
+
+CI runs the authorization-server scenarios of the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance) with zero expected failures. Reproduce the run locally with `bash conformance/run.sh`, which needs Node.
+
 ## Migrating a hand-rolled server
 
 1. Map each hand-written endpoint to the library: metadata, registration, authorize, token, and revocation are served by the router; token verification becomes `oauth.verify_access_token`.

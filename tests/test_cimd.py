@@ -2308,6 +2308,24 @@ async def test_resolve_client_fails_with_server_error_when_hook_changes_protecte
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_resolve_client_logs_sanitized_url_when_hook_returns_server_error(
+    remote: _Remote,
+    settings_factory: Callable[..., ServerSettings],
+    approval: _Approval,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="fastapi_oauth_server.cimd")
+    approval.update = {"claimed": False}
+
+    with pytest.raises(OAuthError) as raised:
+        await resolve_client(_hook_settings(settings_factory, approval), _URL)
+
+    assert raised.value.code == ErrorCode.SERVER_ERROR
+    assert any(_URL in r.getMessage() for r in caplog.records if r.name == "fastapi_oauth_server.cimd")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_authorize_returns_server_error_page_when_hook_changes_protected_field(
     remote: _Remote, approved_client: httpx2.AsyncClient, approval: _Approval
 ) -> None:

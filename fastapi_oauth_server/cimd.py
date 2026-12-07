@@ -395,12 +395,13 @@ async def resolve_client(settings: ServerSettings, client_id: str) -> ClientReco
             settings.approve_registration, record, settings.scopes, protected=DOCUMENT_PROTECTED_FIELDS
         )
     except OAuthError as e:
+        logged_url = client_id.partition("#")[0].partition("?")[0]
+        if e.code == ErrorCode.SERVER_ERROR:
+            logger.error("approve_registration failed for client metadata document %r", logged_url)
+            raise
         if e.code not in (ErrorCode.INVALID_CLIENT_METADATA, ErrorCode.INVALID_REDIRECT_URI):
             raise
-        logger.warning(
-            "Client metadata document refused by approve_registration for %r",
-            client_id.partition("#")[0].partition("?")[0],
-        )
+        logger.warning("Client metadata document refused by approve_registration for %r", logged_url)
         raise OAuthError(ErrorCode.INVALID_CLIENT) from e
 
 

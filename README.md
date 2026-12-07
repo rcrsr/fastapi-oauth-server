@@ -9,13 +9,13 @@ An embedded OAuth 2.1 authorization server for FastAPI apps. It issues tokens fo
 
 ## Why fastapi-oauth-server
 
-- **It is a router in the app you already run.** One `include_router()` call serves metadata, registration, authorize, token, and revocation. No separate identity service to deploy.
-- **Your users stay yours.** Sign-in, sessions, and the consent page remain in your app. The server asks `current_user` who is signed in and sends the user to your `consent_url`.
-- **Nothing new to install.** The only requirements are FastAPI and Pydantic. Redis, metadata-document fetching, and RS256 keys are opt-in extras: `redis`, `cimd`, and `rs256`.
-- **Ready for MCP clients.** Dynamic client registration and client metadata documents let ChatGPT, Claude, and other MCP clients connect without manual setup.
-- **Conformance, verified.** CI runs the authorization-server scenarios of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) with zero expected failures. Reproduce it with `bash conformance/run.sh`.
-- **Safe defaults with no off switch.** PKCE `S256`, exact redirect matching, and refresh rotation with reuse detection are always on. Metadata-document fetches refuse non-global addresses.
-- **No secrets at rest, no leaks on the wire.** Client secrets and refresh tokens are stored only as SHA-256 hashes. Error responses carry a fixed description per RFC code, never exception text.
+- **A router in the app you already run.** One `include_router()` call serves every endpoint; see the [quickstart](docs/quickstart.md).
+- **Your users stay yours.** Sign-in and sessions stay in your app; the server reads `current_user` and sends users to your `consent_url`; see the [guide](docs/guide.md#consent-page).
+- **Nothing new to install.** Only FastAPI and Pydantic are required; `redis`, `cimd`, and `rs256` are opt-in extras; see the [guide](docs/guide.md#extras).
+- **Ready for MCP clients.** Dynamic registration and client metadata documents connect ChatGPT, Claude, and others; see the [protocol](docs/protocol.md#client-metadata-documents).
+- **Conformance, verified.** CI runs the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance) with zero expected failures; see the [guide](docs/guide.md#conformance).
+- **Safe defaults with no off switch.** PKCE `S256`, exact redirect matching, and refresh rotation are always on; see the [protocol](docs/protocol.md#token-endpoint).
+- **No secrets at rest, no leaks on the wire.** Secrets are stored as SHA-256 hashes and errors carry fixed text; see the [protocol](docs/protocol.md#error-codes).
 
 ## Install
 
@@ -83,10 +83,10 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 
 ## What It Does Not Do
 
-- **Sign users in.** Bring your own login and sessions; the server only reads `current_user`.
-- **Store users.** User records live in your app; grants reference a user id.
-- **Rate limit.** The `rate_limit` hook lets you plug in your own limiter.
-- **Federate identity providers.** There is no upstream OAuth or OIDC login; pair it with your own login flow.
+- **Sign users in.** Bring your own login; the server only reads `current_user`; see the [guide](docs/guide.md#consent-page).
+- **Store users.** User records live in your app; grants reference a user id; see the [guide](docs/guide.md#stores).
+- **Rate limit.** The `rate_limit` hook lets you plug in your own limiter; see the [guide](docs/guide.md#rate_limit).
+- **Federate identity providers.** There is no upstream OAuth or OIDC login; pair the [consent page](docs/guide.md#consent-page) with your own login.
 
 **Status:** Pre-alpha. Breaking changes are possible before 1.0 and are marked BREAKING in the [changelog](CHANGELOG.md).
 
