@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Unpack
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import httpx2
@@ -2068,3 +2069,307 @@ async def test_client_credentials_refuses_document_client_with_unauthorized_clie
     assert "access_token" not in response.json()
     grant_store = document_server.settings.grant_store
     assert await grant_store.find_grant(None, _URL, _RESOURCE) is None
+
+
+class _Approval:
+    """An `approve_registration` hook that records what it saw and answers with a switchable verdict."""
+
+    def __init__(self) -> None:
+        self.verdict: bool | ClientRecord | OAuthError = True
+        self.seen: list[ClientRecord] = []
+        self.names: list[str | None] = []
+        self.mutate_name: str | None = None
+        self.update: dict[str, object] | None = None
+
+    async def __call__(self, record: ClientRecord) -> ClientRecord | bool:
+        self.seen.append(record)
+        self.names.append(record.client_name)
+        if self.mutate_name is not None:
+            record.client_name = self.mutate_name
+            self.mutate_name = None
+        if self.update is not None:
+            return record.model_copy(update=self.update)
+        if isinstance(self.verdict, OAuthError):
+            raise self.verdict
+        return self.verdict
+
+
+@pytest.fixture(name="approval")
+def approval_fixture() -> _Approval:
+    return _Approval()
+
+
+@pytest.fixture(name="approved_client")
+def approved_client_fixture(
+    approval: _Approval,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> httpx2.AsyncClient:
+    app = make_app(
+        client_metadata=ClientMetadataConfig(),
+        approve_registration=approval,
+        scopes={"read": "Read", "write": "Write"},
+    )
+    return make_client(app)
+
+
+def _hook_settings(settings_factory: Callable[..., ServerSettings], approval: _Approval) -> ServerSettings:
+    return settings_factory(client_metadata=ClientMetadataConfig(), approve_registration=approval)
+
+
+_REFUSALS = [
+    pytest.param(False, id="false"),
+    pytest.param(
+        OAuthError(ErrorCode.INVALID_CLIENT_METADATA, 403, {"X-Hook-Header": "leak", "Retry-After": "9"}),
+        id="invalid_client_metadata_with_status_and_headers",
+    ),
+    pytest.param(OAuthError(ErrorCode.INVALID_REDIRECT_URI), id="invalid_redirect_uri"),
+]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resolve_client_returns_document_record_when_hook_accepts(
+    remote: _Remote, settings_factory: Callable[..., ServerSettings], approval: _Approval
+) -> None:
+    client = await resolve_client(_hook_settings(settings_factory, approval), _URL)
+
+    assert client.client_id == _URL
+    assert client.client_name == "Example client"
+    assert [seen.client_id for seen in approval.seen] == [_URL]
+    assert approval.seen[0].claimed is True
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", _REFUSALS)
+async def test_resolve_client_refuses_document_as_plain_invalid_client_when_hook_refuses(
+    remote: _Remote,
+    settings_factory: Callable[..., ServerSettings],
+    approval: _Approval,
+    verdict: bool | OAuthError,
+) -> None:
+    approval.verdict = verdict
+
+    with pytest.raises(OAuthError) as raised:
+        await resolve_client(_hook_settings(settings_factory, approval), _URL)
+
+    assert len(approval.seen) == 1
+    assert raised.value.code == ErrorCode.INVALID_CLIENT
+    assert raised.value.status_code == 400
+    assert not raised.value.headers
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", _REFUSALS)
+async def test_oauth_endpoints_refuse_document_client_when_hook_refuses(
+    remote: _Remote,
+    approved_client: httpx2.AsyncClient,
+    approval: _Approval,
+    verdict: bool | OAuthError,
+) -> None:
+    approval.verdict = verdict
+
+    authorize = await approved_client.get("/oauth/authorize", params=_authorize_query())
+    token = await approved_client.post(
+        "/oauth/token",
+        data={"grant_type": "authorization_code", "code": "c", "code_verifier": "v" * 43, "client_id": _URL},
+    )
+    revoke = await approved_client.post("/oauth/revoke", data={"token": "t", "client_id": _URL})
+
+    _assert_page_without_redirect(authorize)
+    for response in (token, revoke):
+        assert response.status_code == 401
+        assert response.json()["error"] == "invalid_client"
+        assert "x-hook-header" not in response.headers
+        assert "retry-after" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", _REFUSALS)
+async def test_consent_steps_treat_request_as_unknown_when_hook_later_refuses(
+    remote: _Remote,
+    approved_client: httpx2.AsyncClient,
+    approval: _Approval,
+    verdict: bool | OAuthError,
+) -> None:
+    started = await approved_client.get("/oauth/authorize", params=_authorize_query())
+    request_id = parse_qs(urlsplit(started.headers["location"]).query)["request_id"][0]
+    approval.verdict = verdict
+
+    details = await approved_client.get(f"/oauth/authorize/requests/{request_id}")
+    decision = await approved_client.post(
+        "/oauth/authorize/decision", json={"request_id": request_id, "approved": True}
+    )
+
+    assert started.status_code == 302
+    for response in (details, decision):
+        assert response.status_code == 404
+        assert response.json()["error"] == "invalid_request"
+        assert "x-hook-header" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_runs_hook_on_every_cache_hit_and_never_caches_verdict(
+    remote: _Remote, approved_client: httpx2.AsyncClient, approval: _Approval
+) -> None:
+    remote.headers = {"Cache-Control": "max-age=300"}
+
+    first = await approved_client.get("/oauth/authorize", params=_authorize_query())
+    second = await approved_client.get("/oauth/authorize", params=_authorize_query())
+    approval.verdict = False
+    third = await approved_client.get("/oauth/authorize", params=_authorize_query())
+
+    assert first.status_code == 302
+    assert second.status_code == 302
+    assert len(remote.requests) == 1
+    assert len(approval.seen) == 3
+    _assert_page_without_redirect(third)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_hook_amended_record_reaches_consent_details_and_caps_scopes(
+    remote: _Remote, approved_client: httpx2.AsyncClient, approval: _Approval
+) -> None:
+    approval.update = {"client_name": "Renamed", "scope": "read"}
+
+    started = await approved_client.get("/oauth/authorize", params=_authorize_query(scope="read"))
+    request_id = parse_qs(urlsplit(started.headers["location"]).query)["request_id"][0]
+    details = await approved_client.get(f"/oauth/authorize/requests/{request_id}")
+    capped = await approved_client.get("/oauth/authorize", params=_authorize_query(scope="write"))
+
+    assert details.json()["client_name"] == "Renamed"
+    assert capped.status_code == 302
+    assert parse_qs(urlsplit(capped.headers["location"]).query)["error"] == ["invalid_scope"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resolve_client_keeps_hook_in_place_mutation_out_of_the_cache(
+    remote: _Remote, settings_factory: Callable[..., ServerSettings], approval: _Approval
+) -> None:
+    remote.headers = {"Cache-Control": "max-age=300"}
+    approval.mutate_name = "Mutated"
+    settings = _hook_settings(settings_factory, approval)
+
+    first = await resolve_client(settings, _URL)
+    second = await resolve_client(settings, _URL)
+
+    assert len(remote.requests) == 1
+    assert first.client_name == "Mutated"
+    assert approval.names == ["Example client", "Example client"]
+    assert second.client_name == "Example client"
+
+
+def _protected_changes() -> list[object]:
+    return [
+        pytest.param({"client_id": "https://other.example.com/m.json"}, "client_id", id="client_id"),
+        pytest.param({"redirect_uris": ["https://evil.example.com/cb"]}, "redirect_uris", id="redirect_uris"),
+        pytest.param(
+            {"grant_types": [GrantType.AUTHORIZATION_CODE, GrantType.CLIENT_CREDENTIALS]},
+            "grant_types",
+            id="grant_types",
+        ),
+        pytest.param({"claimed": False}, "claimed", id="claimed"),
+        pytest.param({"disabled": True}, "disabled", id="disabled"),
+        pytest.param(
+            {"token_endpoint_auth_method": AuthMethod.CLIENT_SECRET_POST},
+            "token_endpoint_auth_method",
+            id="token_endpoint_auth_method",
+        ),
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("changes", "field"), _protected_changes())
+async def test_resolve_client_fails_with_server_error_when_hook_changes_protected_field(
+    remote: _Remote,
+    settings_factory: Callable[..., ServerSettings],
+    approval: _Approval,
+    caplog: pytest.LogCaptureFixture,
+    changes: dict[str, object],
+    field: str,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="fastapi_oauth_server.client_approval")
+    approval.update = changes
+
+    with pytest.raises(OAuthError) as raised:
+        await resolve_client(_hook_settings(settings_factory, approval), _URL)
+
+    assert raised.value.code == ErrorCode.SERVER_ERROR
+    assert raised.value.status_code == 500
+    assert field in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_returns_server_error_page_when_hook_changes_protected_field(
+    remote: _Remote, approved_client: httpx2.AsyncClient, approval: _Approval
+) -> None:
+    approval.update = {"token_endpoint_auth_method": AuthMethod.CLIENT_SECRET_POST}
+
+    response = await approved_client.get("/oauth/authorize", params=_authorize_query())
+
+    assert response.status_code == 500
+    assert "location" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resolve_client_fails_with_server_error_when_hook_returns_invalid_scope(
+    remote: _Remote, settings_factory: Callable[..., ServerSettings], approval: _Approval
+) -> None:
+    approval.update = {"scope": "admin"}
+    settings = settings_factory(
+        client_metadata=ClientMetadataConfig(),
+        approve_registration=approval,
+        scopes={"read": "Read"},
+    )
+
+    with pytest.raises(OAuthError) as raised:
+        await resolve_client(settings, _URL)
+
+    assert raised.value.code == ErrorCode.SERVER_ERROR
+    assert raised.value.status_code == 500
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resolve_client_does_not_run_hook_for_stored_client(
+    settings_factory: Callable[..., ServerSettings], approval: _Approval
+) -> None:
+    store = InMemoryClientStore()
+    store.add(_stored_client(claimed=True))
+    approval.verdict = False
+
+    client = await resolve_client(settings_factory(client_store=store, approve_registration=approval), "dyn-1")
+
+    assert client.client_id == "dyn-1"
+    assert approval.seen == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_verify_access_token_accepts_token_issued_before_hook_refuses(
+    remote: _Remote,
+    approval: _Approval,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> None:
+    server = OAuthServer(
+        **(server_kwargs | {"client_metadata": ClientMetadataConfig(), "approve_registration": approval})
+    )
+    _, token = await _document_token(remote, server, make_client, issue_code, exchange_code)
+    approval.verdict = False
+
+    claims = await server.verify_access_token(token, resource=_RESOURCE)
+
+    assert claims is not None
+    assert claims["client_id"] == _URL
