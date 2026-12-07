@@ -23,6 +23,7 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 ### Fixed
 
 - **Routing:** the trailing-slash twin of a served path answers 404 instead of a redirect, so `redirect_slashes=False` is no longer needed. ([#13](https://github.com/rcrsr/fastapi-oauth-server/issues/13), [#17](https://github.com/rcrsr/fastapi-oauth-server/pull/17))
+- **Authorize:** `state` up to 4,096 characters is now accepted (was 512), so clients that send long state values, such as Gemini, can link accounts. A longer `state` is no longer echoed in the error redirect. ([#19](https://github.com/rcrsr/fastapi-oauth-server/issues/19), [#20](https://github.com/rcrsr/fastapi-oauth-server/pull/20))
 
 ## [0.1.0] - 2026-12-06
 
