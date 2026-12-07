@@ -69,13 +69,16 @@ Pushing `v*` runs `.github/workflows/release.yml`, which:
 1. Runs the full test suite.
 2. Builds sdist and wheel.
 3. Publishes to PyPI via trusted publishing (`skip-existing: true`).
-4. Creates the GitHub release with `--generate-notes` and attaches `dist/*`.
+4. Creates the GitHub release and attaches `dist/*`. The notes open with the
+   body of the release PR that produced the tagged commit, followed by the
+   `--generate-notes` list. With no matching PR, the notes hold only the list.
 
 Consequences for the skill:
 
 - Treat the tag push as a production publish. Confirm before pushing.
-- **Skip `gh release create`.** The workflow owns the GitHub release. Creating
-  one manually collides with it.
+- **Skip `gh release create` and `gh release edit`.** The workflow owns the
+  GitHub release and already places the PR narrative above the generated list.
+  Creating or editing one manually collides with it.
 - After the tag push, report the workflow run URL and stop.
 
 ## Post-release verification
