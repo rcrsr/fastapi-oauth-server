@@ -101,20 +101,12 @@ worker = ClientRecord(
 clients.add(worker, secret=os.environ["NIGHTLY_REPORT_SECRET"])
 ```
 
-- A client holding `client_credentials` needs a secret method; `none` fails validation. A client without `authorization_code` may have an empty `redirect_uris` list. Any record that holds `authorization_code` still needs one to ten redirect URIs.
-- App `ClientStore` schemas that require a redirect URI must accept an empty `redirect_uris` list before they store a machine client.
+- A client holding `client_credentials` needs a secret method; `none` fails validation. A client without `authorization_code` may have an empty `redirect_uris` list. Any record that holds `authorization_code` still needs one to ten redirect URIs. App `ClientStore` schemas that require a redirect URI must accept an empty `redirect_uris` list before they store a machine client.
 - Dynamic registration is unchanged: it refuses `client_credentials`, and a registration still requires at least one redirect URI.
-- The token response carries no refresh token, and the `resource` parameter selects the resource (optional when one is configured).
-- The scope ceiling is the client's `scope` tokens. When the client's `scope` is `None`, the ceiling is the configured `scopes` names, and when neither is set, there is no ceiling: every sent scope is refused with `invalid_scope` before `normalize_scope` runs. Register a `scope` on the client or configure `scopes`. An empty `scopes={}` mapping counts as configured: a client without a registered `scope` then has an empty ceiling, so every sent scope is refused, and `scopes_supported` is omitted from metadata.
-- When `scope` is omitted or blank, the token carries the client's `scope` in registered order, or `""` when it is `None`, and `normalize_scope` is not called. This differs from authorize, where the hook also runs when `scope` is omitted.
-- When `scope` is sent, every value must be inside the ceiling or the request fails with `invalid_scope`. `normalize_scope` then receives the de-duplicated list, and its result must also lie inside the ceiling.
-- Unlike authorize, `normalize_scope` runs whenever `scope` is sent, even when every value is a known scope, and a value outside the ceiling fails with `invalid_scope` before the hook runs. Authorize runs the hook only when `scope` is omitted or holds an unknown value.
-- A `normalize_scope` refusal at `/token` returns its code and status as JSON.
-- A machine client never obtains a scope outside its ceiling, because the hook's result is checked against the ceiling again, and a client with no ceiling obtains none. `require_token(scopes=[...])` names such a scope only for user clients.
-- Any confidential `client_credentials` client may get a token for any configured resource, as authorize clients may. There is no per-client resource list: use separate servers, or check `aud` or the client id in the route when it matters.
-- A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all. A revoke that lands while a token request is being served makes that request fail with `invalid_grant` instead of returning a token that verification would reject.
-- The server lists `client_credentials` in `grant_types_supported` only when `ClientStore.grant_types_in_use()` includes it. `InMemoryClientStore` reports it automatically. An app store inherits an empty default, so it never advertises the grant; override `grant_types_in_use` to return the grant types of stored, enabled clients. The grant works either way. The server awaits `grant_types_in_use` on every metadata request, so keep it cheap or cache it in the app; if it raises, the metadata request fails with a 500 `server_error`.
-- Identity: a machine token has `sub` equal to its `client_id`, no user, and `sub_type` equal to `SubjectType.CLIENT`; a user token has `SubjectType.USER`. Check `claims["sub_type"]` in route code before mapping `sub` to a user, so a machine client is never taken for a user whose id equals the client id.
+- Check `claims["sub_type"]` in route code before mapping `sub` to a user, so a machine client is never taken for a user whose id equals the client id.
+- To give a machine client scopes, register a `scope` on the client or configure `scopes`; without either it obtains no scope.
+
+See [Protocol](protocol.md#client-credentials-grant) for scopes, resources, grants, and metadata.
 
 ### Rolling back
 
@@ -122,7 +114,7 @@ Storing a machine client changes the client record: a record with `redirect_uris
 
 ## Protecting routes
 
-`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims` (whose `sub_type` tells a user token from a machine token), or `None` for a missing or rejected token when `auto_error=False`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Machine clients](#machine-clients)).
+`oauth.require_token(resource=..., scopes=[...], auto_error=True)` returns a FastAPI dependency that verifies the `Authorization: Bearer` token through `verify_access_token`, then yields the `AccessTokenClaims` (whose `sub_type` tells a user token from a machine token), or `None` for a missing or rejected token when `auto_error=False`. `resource` may be omitted when one resource is configured. `scopes` lists the scopes the token must hold; they need not appear in the configured `scopes`, but a machine client never obtains a scope outside its ceiling, and none without one (see [Protocol](protocol.md#client-credentials-grant)).
 
 ```python
 from typing import Annotated
@@ -206,11 +198,11 @@ Hooks are `async def` callables. A hook may refuse a request by raising `OAuthEr
 | Hook | Allowed codes |
 |---|---|
 | `normalize_scope` | `invalid_scope` |
-| `approve_registration` | `invalid_client_metadata`, `invalid_redirect_uri` (a refusal for a client metadata document client answers `invalid_client`, or `invalid_request` with status 404 on the consent details and decision routes) |
+| `approve_registration` | `invalid_client_metadata`, `invalid_redirect_uri` |
 | `on_grant` | `access_denied`, `invalid_scope` |
 | `rate_limit` | `temporarily_unavailable` |
 
-On JSON responses (the token, registration, and consent endpoints, and `rate_limit` on JSON endpoints) an allowed error reaches the client with its code, status, headers, and the fixed description for that code. On the `/authorize` error page it carries its status and headers too. `Cache-Control` and the CSP stay fixed, and `Content-*`, `Set-Cookie`, and `Location` headers are dropped. Redirect refusals carry only `error`, `state`, and `iss`, and drop status and headers: a `normalize_scope` refusal at `/authorize` is a 302 to the client, and an `on_grant` refusal returns the decision's `redirect_url` and issues no code. Any other `OAuthError`, and any other exception, produces `server_error` with status 500; the hook name and code or exception are logged server-side only.
+An allowed refusal reaches the client with its code; anything else is `server_error` with status 500, logged server-side. See [Hook refusals](protocol.md#hook-refusals), with the exception noted there.
 
 ### normalize_scope
 
@@ -247,11 +239,9 @@ The hook result is limited only by the client's scope ceiling.
 
 `approve_registration(client)` receives the would-be client and returns one of three results. True accepts the client as is. False refuses it with `invalid_client_metadata`. A `ClientRecord` accepts that record in place of the original, so the hook can normalize or add metadata. To refuse with a specific code, raise `OAuthError(ErrorCode.INVALID_CLIENT_METADATA, 400)` or `OAuthError(ErrorCode.INVALID_REDIRECT_URI, 400)`; no other code is allowed for this hook. Any other result, `None` included, logs an error and returns `server_error` with status 500.
 
-The hook may not change `client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`, whether it returns a new record or mutates the one it received. The server revalidates the final record. A changed protected field, an invalid record, or an invalid `scope` (it must be a non-empty string of valid scope tokens, each one in `scopes` when `scopes` is configured) logs the hook name and field names, returns `server_error` with status 500, and stores nothing. Registration never grants `client_credentials`, because `grant_types` is protected.
+The hook may not change `client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`; a change returns `server_error`.
 
-The hook runs on both client paths: dynamic registration and client metadata documents. For a document client it runs on every resolution of the client (authorize, token, and revocation requests, and the consent details and decision routes), not once, so keep it cheap and deterministic. A refusal there, by False or by a raised `OAuthError`, answers `invalid_client` whatever code the hook raised, and its status and headers are dropped; the consent details and decision routes instead answer `invalid_request` with status 404, treating the pending request as unknown. On the document path `token_endpoint_auth_method` is an extra protected field beside the ones above: a hook that changes it returns `server_error` with status 500. The hook tells the paths apart by `client_id`: a document client's is its HTTPS document URL, and a dynamically registered client's is an opaque generated id. Access tokens already issued to a document client keep verifying until they expire (1 hour by default) after the hook starts refusing it; delete that client's grants from `GrantStore` for an immediate cutoff.
-
-A `scope` the hook sets is stored as the client's scope ceiling and appears in the registration response. A scope in the request is still never stored. If the hook sets a secret `token_endpoint_auth_method` on a client that asked for `none`, the response carries a `client_secret`; this breaks clients that cannot keep a secret, so do it only for clients you know can.
+The hook runs on every resolution of a document client, so keep it cheap and deterministic. Tell the two paths apart by `client_id`: a document client's `client_id` is its HTTPS document URL, and a dynamically registered client's is an opaque generated id. See [Registration approval](protocol.md#registration-approval).
 
 ```python
 async def approve_registration(client: ClientRecord) -> ClientRecord | bool:
@@ -328,9 +318,11 @@ The authorize endpoint validates the request, stores it as a pending request, an
 
 A pending request lives for 10 minutes and one decision consumes it.
 
+A runnable page that does these steps is in [examples/consent_page.py](../examples/consent_page.py).
+
 ### CSRF
 
-The decision endpoint authenticates with your `current_user` dependency, usually a session cookie, so a cross-site page could try to post to it. The request id is unguessable and bound to the user at the first details call, but defend the session as well: use `SameSite=Lax` or `SameSite=Strict` cookies, and check an `Origin` header or a CSRF token in `current_user` or in middleware for the decision route. The decision and registration endpoints also refuse any request whose `Content-Type` is not `application/json`, which blocks cross-site forms, but that is not a CSRF defense on its own.
+The decision endpoint authenticates with your `current_user` dependency, usually a session cookie, so a cross-site page could try to post to it. The request id is unguessable and bound to the user at the first details call, but defend the session as well: use `SameSite=Lax` or `SameSite=Strict` cookies, and check an `Origin` header or a CSRF token in `current_user` or in middleware for the decision route. The decision and registration endpoints also refuse any request whose `Content-Type` is not `application/json`, which blocks cross-site forms, but that is not a CSRF defense on its own. The [consent page example](../examples/consent_page.py) sets its session cookie with `SameSite=Lax`. It also serves the page with `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so another site cannot frame it for clickjacking; do the same on your own consent page.
 
 ### CORS
 
