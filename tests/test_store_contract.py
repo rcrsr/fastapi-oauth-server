@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx2
 import pytest
+import pytest_asyncio
 from fakeredis import FakeAsyncRedis, FakeServer
 from fakeredis.aioredis import FakeAsyncRedisConnection
 from fastapi import FastAPI
@@ -44,38 +45,36 @@ def _refresh(token_hash: str = "h1", grant_id: str = "g1", **overrides: object) 
     return RefreshTokenRecord.model_validate(fields)
 
 
+_WARM_CONNECTIONS = 64  # above the widest gather in this file (50 callers)
+
+
 class _InterleavingConnection(FakeAsyncRedisConnection):
-    """Yields to the event loop once per command round trip so concurrent coroutines interleave.
-
-    The connection handshake (CLIENT SETINFO) makes extra read_response calls on a fresh connection that a pooled
-    connection does not make. Yields are skipped while connecting, so fresh and pooled connections take the same
-    number of yields per command and a warm-connection coroutine cannot finish ahead of a cold one.
-    """
-
-    _connecting = False
-
-    async def connect_check_health(self, *args: object, **kwargs: object) -> None:
-        self._connecting = True
-        try:
-            await super().connect_check_health(*args, **kwargs)
-        finally:
-            self._connecting = False
+    """Yields to the event loop once per command round trip so concurrent coroutines interleave."""
 
     async def read_response(self, **kwargs: object) -> object:
-        if not self._connecting:
-            await asyncio.sleep(0)
+        await asyncio.sleep(0)
         return await super().read_response(**kwargs)
 
 
-def _interleaving_redis() -> FakeAsyncRedis:
-    return FakeAsyncRedis(server=FakeServer(), decode_responses=True, connection_class=_InterleavingConnection)
+async def _interleaving_redis() -> FakeAsyncRedis:
+    """Return a client whose pool already holds connected connections.
+
+    Opening a connection takes a Python-version-dependent number of event-loop turns (1 on 3.15, 16 on 3.11), so a
+    coroutine on a fresh connection would fall behind one on a pooled connection and the race would never happen.
+    Pre-connecting the pool gives every concurrent caller a warm connection and the same number of turns per command.
+    """
+    redis = FakeAsyncRedis(server=FakeServer(), decode_responses=True, connection_class=_InterleavingConnection)
+    pool = redis.connection_pool
+    connections = [await pool.get_connection() for _ in range(_WARM_CONNECTIONS)]
+    for connection in connections:
+        await pool.release(connection)
+    return redis
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_interleaving_redis_exposes_lost_update() -> None:
-    redis = _interleaving_redis()
-    await redis.ping()  # warm one pooled connection; a fresh connection's handshake would add extra yields
+    redis = await _interleaving_redis()
 
     async def increment() -> None:
         current = int(await redis.get("counter") or 0)
@@ -86,20 +85,20 @@ async def test_interleaving_redis_exposes_lost_update() -> None:
     assert await redis.get("counter") == "1"
 
 
-@pytest.fixture(name="client_store", params=["memory", "redis"])
-def client_store_fixture(request: pytest.FixtureRequest) -> ClientStore:
+@pytest_asyncio.fixture(name="client_store", params=["memory", "redis"])
+async def client_store_fixture(request: pytest.FixtureRequest) -> ClientStore:
     if request.param == "memory":
         return InMemoryClientStore()
-    store = RedisClientStore(_interleaving_redis())
+    store = RedisClientStore(await _interleaving_redis())
     store.bind()
     return store
 
 
-@pytest.fixture(name="grant_store", params=["memory", "redis"])
-def grant_store_fixture(request: pytest.FixtureRequest) -> GrantStore:
+@pytest_asyncio.fixture(name="grant_store", params=["memory", "redis"])
+async def grant_store_fixture(request: pytest.FixtureRequest) -> GrantStore:
     if request.param == "memory":
         return InMemoryGrantStore()
-    store = RedisGrantStore(_interleaving_redis())
+    store = RedisGrantStore(await _interleaving_redis())
     store.bind()
     return store
 
