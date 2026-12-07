@@ -181,15 +181,16 @@ def test_public_symbol_has_docstring_and_reference_entry_with_python_example(nam
 
 
 @pytest.mark.unit
-def test_readme_feature_bullets_are_two_lines_or_fewer() -> None:
+@pytest.mark.parametrize("heading", ["Features", "Why fastapi-oauth-server", "What It Does Not Do"])
+def test_readme_bullets_are_two_lines_or_fewer_and_link_docs(heading: str) -> None:
     readme = _read("README.md")
-    match = re.search(r"^## Features\s*$(.*?)(?=^## |\Z)", readme, flags=re.DOTALL | re.MULTILINE)
+    match = re.search(rf"^## {re.escape(heading)}\s*$(.*?)(?=^## |\Z)", readme, flags=re.DOTALL | re.MULTILINE)
     assert match is not None
     bullets: list[list[str]] = []
     for line in match.group(1).splitlines():
         if line.startswith("- "):
             bullets.append([line])
-        elif line.strip() and bullets:
+        elif line.strip() and bullets and not line.startswith("**Status"):
             bullets[-1].append(line)
 
     assert bullets
@@ -221,7 +222,7 @@ def test_quickstart_page_is_unchanged_from_the_pinned_digest() -> None:
 
 @pytest.mark.unit
 def test_readme_first_paragraph_names_rest_apis_and_mcp_clients() -> None:
-    paragraph = re.search(r"^# .*?\n\n(.+?)\n\n", _read("README.md"), flags=re.DOTALL)
+    paragraph = re.search(r"^# .*?\n\n(?:\[!\[.*?\n\n)?(.+?)\n\n", _read("README.md"), flags=re.DOTALL)
 
     assert paragraph is not None
     assert "REST APIs" in paragraph.group(1)

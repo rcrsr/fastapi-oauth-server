@@ -117,7 +117,12 @@ class OAuthServer:
             client_metadata: Enables client metadata documents when set.
             lifetimes: Token and client lifetimes; defaults when None.
             normalize_scope: Optional async scope hook.
-            approve_registration: Optional async registration hook.
+            approve_registration: Optional async hook that runs on dynamic registration and on every
+                resolution of a Client ID Metadata Document client. A document-path refusal answers
+                invalid_client (invalid_request with status 404 on the consent details and decision
+                routes), dropping the hook's status and headers; token_endpoint_auth_method is
+                protected there too. Tell the paths apart by client_id (an HTTPS document URL vs an
+                opaque generated id).
             on_grant: Optional async grant hook.
             rate_limit: Optional async hook called first on every endpoint.
             extra_metadata_paths: Additional paths that serve the metadata document.

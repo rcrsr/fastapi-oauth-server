@@ -110,7 +110,7 @@ Errors from JSON endpoints use the body `{"error": "<code>", "error_description"
 | Code | Status | Meaning |
 |------|--------|---------|
 | `invalid_request` | 400, or 404 for an unknown pending request | The request is missing a parameter or is malformed |
-| `invalid_client` | 400, or 401 at the token and revocation endpoints | Client authentication failed or the client is unknown; a failed Basic attempt adds `WWW-Authenticate: Basic` |
+| `invalid_client` | 400, or 401 at the token and revocation endpoints | Client authentication failed, the client is unknown, or an `approve_registration` hook refused a metadata-document client (the consent details and decision routes answer `invalid_request` with 404 instead); a failed Basic attempt adds `WWW-Authenticate: Basic` |
 | `invalid_grant` | 400 | The code, refresh token, redirect URI, or PKCE verifier is invalid, expired, or revoked |
 | `unauthorized_client` | 400 | The client may not use this grant type |
 | `unsupported_grant_type` | 400 | The grant type is not supported |
@@ -165,7 +165,7 @@ Draft requirements and recommendations the server follows:
 - The document holds no private keys, and does not hold both `jwks` and `jwks_uri` (§4.1).
 - The server reads `token_endpoint_auth_methods_supported`. When the document declares both properties, `token_endpoint_auth_method` must appear in the list. When it declares neither, the method is `none`; an absent `token_endpoint_auth_method` is never read as `client_secret_basic`. A list without a method the server supports for document clients (`none` only) refuses the client with `invalid_client` (§5).
 - The server intersects the document's `grant_types` and `response_types` with the values it supports (`authorization_code` and `refresh_token`; `code`) and refuses the client with `invalid_client` when either intersection is empty. When the document declares `grant_types`, the client may use only the grant types in the intersection (§6).
-- A refused or unreachable document fails the authorization request on an error page and never redirects to the client. At the token and revocation endpoints it fails with `invalid_client`, for transient failures too; the draft allows status 503 in that case (§6.1).
+- A refused or unreachable document, including one an `approve_registration` hook refuses, fails the authorization request on an error page and never redirects to the client. At the token and revocation endpoints it fails with `invalid_client`, for transient failures too; the draft allows status 503 in that case (§6.1). On the consent details and decision routes it fails with `invalid_request` and status 404, as for an unknown pending request.
 - Invalid documents and errors are never cached (§6.2).
 - Caching follows the `Cache-Control` header (`max-age`, `no-store`, `no-cache`), and the effective duration is capped (§6.2). A response without `max-age` is cached for a 5-minute default, as the draft recommends a minimum duration when none is indicated; only `Cache-Control` is read and an `Expires` header is still ignored.
 - The size read is bounded; the draft recommends 5 kilobytes (§10.11).
@@ -182,6 +182,7 @@ Beyond the draft, this server adds the following (the draft permits one of `jwks
 - `client_name` must be a non-empty string and `redirect_uris` must be valid.
 - The document may hold no `jwks` or `jwks_uri` member, and its authentication method is `none`.
 - `grant_types`, `response_types`, and `token_endpoint_auth_methods_supported` must be JSON arrays when present. The draft sets no rule for an absent `grant_types` or `response_types`, and the server accepts both. A document without `grant_types` gets both supported grant types, `authorization_code` and `refresh_token`, which is the dynamic-registration default; the server does not apply the RFC 7591 default of `["authorization_code"]`. A document without `response_types` uses `code`, the only response type the server supports.
+- Host approval runs on every resolution: the `approve_registration` hook decides on each resolution of a document client, not once, and a refusal answers `invalid_client` (`invalid_request` with 404 on the consent details and decision routes). The draft leaves client admission to the server.
 - A declared `grant_types` whose intersection lacks `authorization_code` is refused with `invalid_client`. Every client obtains its first tokens through the authorization code flow, so a client limited to `refresh_token` could never exchange a code. The draft requires only a non-empty intersection (§6).
 - The host is resolved first and refused unless every address is globally routable; the connection goes to the vetted address with the hostname as `Host` and TLS server name.
 - The response must not be content-encoded and is at most 5120 bytes; the whole fetch lasts at most 5 seconds.

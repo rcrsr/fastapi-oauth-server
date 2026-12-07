@@ -36,6 +36,7 @@ from urllib.parse import SplitResult, unquote, urlsplit
 from pydantic import ValidationError
 
 from fastapi_oauth_server import models
+from fastapi_oauth_server.client_approval import DOCUMENT_PROTECTED_FIELDS, approve_client
 from fastapi_oauth_server.config import ClientMetadataConfig, MetadataResponse, ServerSettings
 from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import hash_token
@@ -357,6 +358,12 @@ async def resolve_client(settings: ServerSettings, client_id: str) -> ClientReco
     are enabled, and is unknown when they are not. Any other URL-shaped identifier reaches the fetch
     path, where it is refused and the refusal is logged. Pre-registered clients are claimed and never expire.
 
+    When `approve_registration` is set, it runs on every document resolution, cache hits included,
+    and its verdict is never cached. Stored clients never reach it. A refusal (`False`, or
+    `invalid_client_metadata` or `invalid_redirect_uri` raised by the hook) is logged with the
+    document URL without query or fragment and raised as a fresh `invalid_client`; the hook's
+    status code and headers are dropped. A `server_error` from the hook passes through unchanged.
+
     Args:
         settings: The validated server settings.
         client_id: The client identifier from the request.
@@ -366,7 +373,8 @@ async def resolve_client(settings: ServerSettings, client_id: str) -> ClientReco
 
     Raises:
         OAuthError: `invalid_client` when the client is unknown, expired, disabled, or its
-            document is refused.
+            document is refused by the fetch checks or the approval hook; `server_error` (500)
+            when the approval hook fails.
     """
     store = settings.client_store
     client = await store.get_client(client_id)
@@ -379,7 +387,22 @@ async def resolve_client(settings: ServerSettings, client_id: str) -> ClientReco
         return client
     if settings.client_metadata is None or not client_id.startswith(_URL_SCHEMES):
         raise OAuthError(ErrorCode.INVALID_CLIENT)
-    return await fetch_client_document(client_id, settings.client_metadata, settings.ephemeral_store)
+    record = await fetch_client_document(client_id, settings.client_metadata, settings.ephemeral_store)
+    if settings.approve_registration is None:
+        return record
+    try:
+        return await approve_client(
+            settings.approve_registration, record, settings.scopes, protected=DOCUMENT_PROTECTED_FIELDS
+        )
+    except OAuthError as e:
+        logged_url = client_id.partition("#")[0].partition("?")[0]
+        if e.code == ErrorCode.SERVER_ERROR:
+            logger.error("approve_registration failed for client metadata document %r", logged_url)
+            raise
+        if e.code not in (ErrorCode.INVALID_CLIENT_METADATA, ErrorCode.INVALID_REDIRECT_URI):
+            raise
+        logger.warning("Client metadata document refused by approve_registration for %r", logged_url)
+        raise OAuthError(ErrorCode.INVALID_CLIENT) from e
 
 
 def is_document_client_id(client_id: str) -> bool:

@@ -21,7 +21,7 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `client_metadata` | no | `None` | A `ClientMetadataConfig` turns on client metadata documents. |
 | `lifetimes` | no | `LifetimeConfig()` | Token and client lifetimes. |
 | `normalize_scope` | no | `None` | Async hook that decides scopes. |
-| `approve_registration` | no | `None` | Async hook that accepts or refuses a dynamic registration. |
+| `approve_registration` | no | `None` | Async hook that accepts or refuses a dynamic registration or a client metadata document client. |
 | `on_grant` | no | `None` | Async hook that adds claims when the user approves. |
 | `rate_limit` | no | `None` | Async hook called first on every endpoint. |
 | `extra_metadata_paths` | no | `()` | Further paths that serve the metadata document. |
@@ -205,7 +205,7 @@ Hooks are `async def` callables. A hook may refuse a request by raising `OAuthEr
 | Hook | Allowed codes |
 |---|---|
 | `normalize_scope` | `invalid_scope` |
-| `approve_registration` | `invalid_client_metadata`, `invalid_redirect_uri` |
+| `approve_registration` | `invalid_client_metadata`, `invalid_redirect_uri` (a refusal for a client metadata document client answers `invalid_client`, or `invalid_request` with status 404 on the consent details and decision routes) |
 | `on_grant` | `access_denied`, `invalid_scope` |
 | `rate_limit` | `temporarily_unavailable` |
 
@@ -247,6 +247,8 @@ The hook result is limited only by the client's scope ceiling.
 `approve_registration(client)` receives the would-be client and returns one of three results. True accepts the client as is. False refuses it with `invalid_client_metadata`. A `ClientRecord` accepts that record in place of the original, so the hook can normalize or add metadata. To refuse with a specific code, raise `OAuthError(ErrorCode.INVALID_CLIENT_METADATA, 400)` or `OAuthError(ErrorCode.INVALID_REDIRECT_URI, 400)`; no other code is allowed for this hook. Any other result, `None` included, logs an error and returns `server_error` with status 500.
 
 The hook may not change `client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`, whether it returns a new record or mutates the one it received. The server revalidates the final record. A changed protected field, an invalid record, or an invalid `scope` (it must be a non-empty string of valid scope tokens, each one in `scopes` when `scopes` is configured) logs the hook name and field names, returns `server_error` with status 500, and stores nothing. Registration never grants `client_credentials`, because `grant_types` is protected.
+
+The hook runs on both client paths: dynamic registration and client metadata documents. For a document client it runs on every resolution of the client (authorize, token, and revocation requests, and the consent details and decision routes), not once, so keep it cheap and deterministic. A refusal there, by False or by a raised `OAuthError`, answers `invalid_client` whatever code the hook raised, and its status and headers are dropped; the consent details and decision routes instead answer `invalid_request` with status 404, treating the pending request as unknown. On the document path `token_endpoint_auth_method` is an extra protected field beside the ones above: a hook that changes it returns `server_error` with status 500. The hook tells the paths apart by `client_id`: a document client's is its HTTPS document URL, and a dynamically registered client's is an opaque generated id. Access tokens already issued to a document client keep verifying until they expire (1 hour by default) after the hook starts refusing it; delete that client's grants from `GrantStore` for an immediate cutoff.
 
 A `scope` the hook sets is stored as the client's scope ceiling and appears in the registration response. A scope in the request is still never stored. If the hook sets a secret `token_endpoint_auth_method` on a client that asked for `none`, the response carries a `client_secret`; this breaks clients that cannot keep a secret, so do it only for clients you know can.
 
@@ -332,6 +334,10 @@ The decision endpoint authenticates with your `current_user` dependency, usually
 ### CORS
 
 The library adds no CORS headers. Serve your consent page from the same origin as the issuer when you can. If the page lives on another origin, add `CORSMiddleware` with that exact origin and `allow_credentials=True`, limited to the details and decision paths; never combine a wildcard origin with credentials. Browser-based MCP clients also need CORS on the metadata, registration, and token endpoints.
+
+## Conformance
+
+CI runs the authorization-server scenarios of the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance) with zero expected failures. Reproduce the run locally with `bash conformance/run.sh`, which needs Node.
 
 ## Migrating a hand-rolled server
 

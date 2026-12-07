@@ -9,6 +9,10 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING** **Hooks:** `approve_registration` now also runs for client metadata document clients, on every resolution of the client. A refusal there answers `invalid_client` (on the consent details and decision routes, `invalid_request` with status 404), and changing `token_endpoint_auth_method` there is `server_error`. Migration: a hook meant only for dynamic registration returns True when `client_id` is an HTTPS URL. ([#9](https://github.com/rcrsr/fastapi-oauth-server/pull/9))
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
