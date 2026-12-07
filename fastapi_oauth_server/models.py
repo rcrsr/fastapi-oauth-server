@@ -1,5 +1,6 @@
 """Records, the UTC clock, and the fixed lifetime of authorization codes and pending requests."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self, TypedDict, TypeVar
 from urllib.parse import urlsplit
@@ -11,7 +12,22 @@ from fastapi_oauth_server.constants import AuthMethod, GrantType, SubjectType
 EPHEMERAL_LIFETIME = timedelta(seconds=600)
 """Fixed lifetime of an authorization code and a pending authorization request."""
 
+MAX_ACCESS_TOKEN_BYTES = 8 * 1024
+"""Longest access token in bytes the decode path examines; longer or non-ASCII input is refused before any decoding."""
+
+_STRING_CLAIMS = ("iss", "sub", "aud", "client_id", "scope", "jti", "grant_id", "sub_type")
+_INTEGER_CLAIMS = ("iat", "exp")
+
 _RecordT = TypeVar("_RecordT", bound=BaseModel)
+
+
+def has_access_token_claim_shape(decoded: Mapping[str, object]) -> bool:
+    """Whether the string claims are strings, `sub_type` names a known subject type, and the times are integers."""
+    return (
+        all(isinstance(decoded.get(name), str) for name in _STRING_CLAIMS)
+        and decoded["sub_type"] in {member.value for member in SubjectType}
+        and all(type(decoded.get(name)) is int for name in _INTEGER_CLAIMS)
+    )
 
 
 def split_scope(scope: str) -> list[str]:

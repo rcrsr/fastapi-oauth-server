@@ -865,8 +865,8 @@ async def test_token_and_secret_hashes_equal_unkeyed_sha256(
 
 
 @pytest.mark.unit
-def test_jwt_verify_is_called_only_by_the_access_token_decode_path() -> None:
-    assert _references("decode_jwt") == {("tokens.py", "_checked_claims")}
+def test_jwt_verify_is_called_only_by_the_access_token_and_jwks_decode_paths() -> None:
+    assert _references("decode_jwt") == {("tokens.py", "_checked_claims"), ("jwks.py", "verify")}
     assert _references("_checked_claims") == {("tokens.py", "decode_access_token")}
     assert _references("decode_access_token") == {
         ("server.py", "verify_access_token"),

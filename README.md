@@ -76,7 +76,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 - Pre-registered clients, dynamic registration, and client metadata documents; see the [guide](docs/guide.md#modes-and-registration-paths).
 - App-owned stores for clients, grants, and refresh tokens, with in-memory defaults, and a Redis-backed ephemeral store (`RedisEphemeralStore`); see the [guide](docs/guide.md#stores).
 - Hooks for scopes, registration approval, grant claims, and rate limiting; see the [guide](docs/guide.md#hooks).
-- Verifies access tokens in process, or in a separate service with RS256; see the [guide](docs/guide.md#modes-and-registration-paths).
+- Verifies access tokens in process, or in another service with `JwksVerifier` (RS256, no stores or secret); see the [guide](docs/guide.md#verifying-in-a-separate-service).
 - Guards routes with `oauth.require_token(...)`, with scope checks and `WWW-Authenticate` challenges; see the [guide](docs/guide.md#protecting-routes).
 - Machine clients use the `client_credentials` grant, with no user and no redirect URI; see the [guide](docs/guide.md#machine-clients).
 - Optional Protected Resource Metadata (RFC 9728) for each resource; see the [guide](docs/guide.md#protected-resource-metadata).
@@ -96,14 +96,14 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 - [Documentation index](docs/README.md): every page, grouped by task
 - [Guide](docs/guide.md): configuration, modes, stores, hooks, consent page, and migration
 - [Protocol Reference](docs/protocol.md): endpoints, wire formats, and error codes
-- [API Reference](docs/reference.md): all 27 exports
+- [API Reference](docs/reference.md): all 28 exports
 - [Example](examples/rest_api.py): a REST API protected with `client_credentials`
 - [Consent page example](examples/consent_page.py): sign-in and consent for the authorization code flow
 - [Changelog](CHANGELOG.md): release notes and breaking changes
 
 ## Companion package
 
-[fastapi-mcp-router](https://github.com/rcrsr/fastapi-mcp-router) adds an MCP endpoint to a FastAPI app. The two packages connect through plain values: the issuer URL, the resource URL, and a callable that wraps `oauth.verify_access_token`. See [Router wiring](docs/guide.md#router-wiring).
+[fastapi-mcp-router](https://github.com/rcrsr/fastapi-mcp-router) adds an MCP endpoint to a FastAPI app. The two packages connect through plain values: the issuer URL, the resource URL, and a callable that wraps `oauth.verify_access_token`, or `JwksVerifier(...).verify` in another process. `JwksVerifier(...).verify` raises `OAuthError` (503) when it cannot fetch keys, so map that error to a 503. See [Router wiring](docs/guide.md#router-wiring).
 
 ## Licence
 

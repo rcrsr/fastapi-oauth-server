@@ -31,11 +31,13 @@ from fastapi_oauth_server.crypto import (
 from fastapi_oauth_server.errors import OAuthError, call_scope_hook, read_bounded_body
 from fastapi_oauth_server.models import (
     EPHEMERAL_LIFETIME,
+    MAX_ACCESS_TOKEN_BYTES,
     AccessTokenClaims,
     AuthorizationCode,
     ClientRecord,
     GrantRecord,
     RefreshTokenRecord,
+    has_access_token_claim_shape,
     parse_record,
 )
 from fastapi_oauth_server.stores import code_grant_key, code_key
@@ -44,9 +46,6 @@ logger = logging.getLogger(__name__)
 
 GrantHandler = Callable[[Mapping[str, str], ClientRecord], Awaitable[dict[str, object]]]
 """A grant handler: parsed form and authenticated client in, token response object out."""
-
-MAX_ACCESS_TOKEN_BYTES = 8 * 1024
-"""Longest access token in bytes the decode path examines; longer or non-ASCII input is refused before any decoding."""
 
 _FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
 _TOKEN_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -477,12 +476,10 @@ def _widened_scopes(configured: list[str], held: list[str], approved: list[str])
     return [scope for scope in configured if scope in wanted] + [scope for scope in wanted if scope not in configured]
 
 
-_STRING_CLAIMS = ("iss", "sub", "aud", "client_id", "scope", "jti", "grant_id", "sub_type")
-_INTEGER_CLAIMS = ("iat", "exp")
-
-
 async def decode_access_token(settings: ServerSettings, token: str, resource: str | None) -> AccessTokenClaims | None:
-    """Decode and fully check an access token; the one place the library decodes access tokens.
+    """Decode and fully check an access token.
+
+    This is the one place the server decodes access tokens; `JwksVerifier` is the separate stateless path.
 
     Checks, in order: length bound; pinned algorithm and signature; issuer, audience, and expiry;
     the grant named by the `grant_id` claim (never a lookup by tuple); the grant's client and
@@ -520,21 +517,12 @@ async def decode_access_token(settings: ServerSettings, token: str, resource: st
     return claims
 
 
-def _has_claim_shape(decoded: Mapping[str, object]) -> bool:
-    """Whether the string claims are strings, `sub_type` names a known subject type, and the times are integers."""
-    return (
-        all(isinstance(decoded.get(name), str) for name in _STRING_CLAIMS)
-        and decoded["sub_type"] in {member.value for member in SubjectType}
-        and all(type(decoded.get(name)) is int for name in _INTEGER_CLAIMS)
-    )
-
-
 def _checked_claims(settings: ServerSettings, token: str, resource: str | None) -> AccessTokenClaims | None:
     """Return the signed claims when their shape, issuer, audience, and expiry are acceptable."""
     decoded = decode_jwt(token, settings.loaded_key)
     if decoded is None:
         return None
-    if not _has_claim_shape(decoded):
+    if not has_access_token_claim_shape(decoded):
         return None
     audience_ok = decoded["aud"] == resource if resource is not None else decoded["aud"] in settings.resources
     if decoded["iss"] != settings.issuer or not audience_ok:

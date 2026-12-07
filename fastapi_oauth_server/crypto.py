@@ -111,6 +111,21 @@ def key_algorithm(key: "SigningKey") -> str:
     return RS256 if _PEM_PRIVATE_KEY_RE.match(text.lstrip()) else HS256
 
 
+class JwkSetError(ValueError):
+    """A JWK Set could not be loaded; `kind` is one fixed reason and never document content.
+
+    Attributes:
+        kind: `"not a JWK Set"`, `"duplicate kid"`, or `"no usable key"`.
+    """
+
+    kind: str
+
+    def __init__(self, kind: str) -> None:
+        """Store the fixed failure kind as the message."""
+        super().__init__(kind)
+        self.kind = kind
+
+
 class LoadedKey:
     """A signing key parsed once at configuration time.
 
@@ -120,7 +135,8 @@ class LoadedKey:
     Attributes:
         algorithm: `"HS256"` or `"RS256"`.
         secret: HS256 secret bytes, None for RS256.
-        private_key: RSA private key object, None for HS256.
+        private_key: RSA private key object, None for HS256 and for a verification-only
+            RS256 key loaded from a JWK Set.
         public_key: RSA public key object, None for HS256.
         kid: RFC 7638 thumbprint of the RSA public key, None for HS256.
     """
@@ -173,10 +189,12 @@ class LoadedKey:
         """Key size that configuration checks compare against the minimums.
 
         Secret length in bytes for HS256 (minimum `HS256_MIN_KEY_BYTES`), or modulus
-        length in bits for RS256 (minimum `RSA_MIN_KEY_BITS`).
+        length in bits for RS256 (minimum `RSA_MIN_KEY_BITS`), including a public-only key.
         """
         if self.private_key is not None:
             return self.private_key.key_size
+        if self.public_key is not None:
+            return self.public_key.key_size
         return len(self.secret or b"")
 
 
@@ -266,6 +284,90 @@ def build_jwks(key: LoadedKey) -> dict[str, object]:
         raise ValueError("JWKS requires an RS256 key")
     jwk: dict[str, object] = {**_rsa_members(key.public_key), "kid": key.kid, "alg": RS256, "use": "sig"}
     return {"keys": [jwk]}
+
+
+def load_jwks(document: object) -> dict[str, LoadedKey]:
+    """Parse a JWK Set into RS256 verification-only keys, the inverse of `build_jwks`.
+
+    A JWK is skipped, not rejected, when `kty` is not `RSA`, `alg` is present and not
+    `RS256`, `use` is present and not `sig`, `kid` is missing, not a string, or empty,
+    `n` or `e` is not canonical base64url, or the modulus is under `RSA_MIN_KEY_BITS`.
+
+    Args:
+        document: Decoded JSON document expected to be `{"keys": [...]}`.
+
+    Returns:
+        Loaded keys by `kid`, each with `private_key` None.
+
+    Raises:
+        JwkSetError: If the document is not a JWK Set (`kind` "not a JWK Set"), two usable
+            JWKs share a `kid` ("duplicate kid"), or no JWK is usable ("no usable key").
+        ImportError: If `cryptography` is not installed.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+    except ImportError as e:
+        raise ImportError("RS256 requires the 'rs256' extra: pip install fastapi-oauth-server[rs256]") from e
+    if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
+        raise JwkSetError("not a JWK Set")
+    keys: dict[str, LoadedKey] = {}
+    for jwk in document["keys"]:
+        parsed = _parse_rsa_jwk(jwk)
+        if parsed is None:
+            continue
+        kid, n, e = parsed
+        try:
+            public_key = RSAPublicNumbers(e, n).public_key()
+        except ValueError:
+            continue
+        if kid in keys:
+            raise JwkSetError("duplicate kid")
+        keys[kid] = LoadedKey(RS256, None, None, public_key, kid)
+    if not keys:
+        raise JwkSetError("no usable key")
+    return keys
+
+
+def unverified_kid(token: str) -> str | None:
+    """Return the `kid` from a token's header without verifying anything.
+
+    This only picks which key to verify with; it never trusts the token. The result is
+    attacker-controlled until `decode_jwt` verifies the signature.
+
+    Args:
+        token: Compact serialized JWT.
+
+    Returns:
+        The header `kid`, or None when the token is malformed or `kid` is missing or
+        not a string.
+    """
+    try:
+        header_part, _payload_part, _signature_part = token.split(".")
+        header = json.loads(_b64url_decode(header_part))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(header, dict):
+        return None
+    kid = header.get("kid")
+    return kid if isinstance(kid, str) else None
+
+
+def _parse_rsa_jwk(jwk: object) -> tuple[str, int, int] | None:
+    if not isinstance(jwk, dict) or jwk.get("kty") != "RSA":
+        return None
+    if jwk.get("alg", RS256) != RS256 or jwk.get("use", "sig") != "sig":
+        return None
+    kid, n_text, e_text = jwk.get("kid"), jwk.get("n"), jwk.get("e")
+    if not isinstance(kid, str) or not kid or not isinstance(n_text, str) or not isinstance(e_text, str):
+        return None
+    try:
+        n = int.from_bytes(_b64url_decode(n_text), "big")
+        e = int.from_bytes(_b64url_decode(e_text), "big")
+    except ValueError:
+        return None
+    if n.bit_length() < RSA_MIN_KEY_BITS:
+        return None
+    return kid, n, e
 
 
 def _secret_bytes(key: str | bytes) -> bytes:
