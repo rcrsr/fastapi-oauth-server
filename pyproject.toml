@@ -35,7 +35,7 @@ Changelog = "https://github.com/rcrsr/fastapi-oauth-server/blob/main/CHANGELOG.m
 [project.optional-dependencies]
 redis = ["redis>=5.0.0"]
 cimd = ["httpx>=0.28.0"]
-rs256 = ["cryptography>=44.0.0"]
+rs256 = ["cryptography>=44.0.0", "httpx>=0.28.0"]
 dev = [
     "build==1.6.1",
     "cryptography==51.0.1",

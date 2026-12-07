@@ -11,6 +11,7 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ### Added
 
+- **Verification:** `JwksVerifier` verifies RS256 access tokens in a separate service from the issuer's JWKS. The `rs256` extra now also installs `httpx`. ([#14](https://github.com/rcrsr/fastapi-oauth-server/issues/14), [#21](https://github.com/rcrsr/fastapi-oauth-server/pull/21))
 - **Example app:** `examples/consent_page.py` shows sign-in and consent for the authorization code flow. ([#12](https://github.com/rcrsr/fastapi-oauth-server/issues/12), [#18](https://github.com/rcrsr/fastapi-oauth-server/pull/18))
 
 ### Changed

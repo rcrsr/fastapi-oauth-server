@@ -29,6 +29,19 @@ claims = await oauth.verify_access_token(token, resource="https://api.example.co
 guard = oauth.require_token(resource="https://api.example.com/mcp", scopes=["read"])  # a FastAPI dependency
 ```
 
+### `JwksVerifier`
+
+Verify access tokens from one issuer with its published signing keys.
+
+It needs the `rs256` extra and an RS256 server. Construction does no network I/O and raises `ValueError` for an unacceptable issuer or resource, or when the extra is missing. `verify` returns the claims, or None for a token it must not accept, and raises `OAuthError` with `temporarily_unavailable` (503) when it holds no unexpired key set and cannot fetch one. It cannot see revocation, so a revoked token stays valid until it expires.
+
+```python
+from fastapi_oauth_server import JwksVerifier
+
+verifier = JwksVerifier(issuer="https://auth.example.com", resource="https://api.example.com/mcp")
+claims = await verifier.verify(token)
+```
+
 ## Configuration
 
 ### `LifetimeConfig`

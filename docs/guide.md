@@ -64,14 +64,14 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 |-------|---------|---------|
 | `redis` | `pip install fastapi-oauth-server[redis]` | `RedisEphemeralStore` |
 | `cimd` | `pip install fastapi-oauth-server[cimd]` | The built-in fetcher for client metadata documents |
-| `rs256` | `pip install fastapi-oauth-server[rs256]` | RSA signing keys and the JWKS endpoint |
+| `rs256` | `pip install fastapi-oauth-server[rs256]` | RSA signing keys, the JWKS endpoint, and `JwksVerifier` (also installs `httpx`) |
 
 ## Modes and registration paths
 
 | Path | Kind | How it works | Notes |
 |------|------|--------------|-------|
 | Same-origin | Mode | The resource server runs in the same process and calls `oauth.verify_access_token`, or guards routes with `oauth.require_token`. | `require_token` calls `verify_access_token`. The call reads the grant and client from the stores every time, so revocation takes effect at once. |
-| Separate-service | Mode | The resource server verifies the token signature itself, with the shared HS256 secret or the RS256 JWKS. | Revocation latency equals the access-token lifetime: the service cannot see the grant store, so a revoked token stays valid until it expires. Shorten `access_token` to shorten the window. |
+| Separate-service | Mode | The resource server verifies the token signature itself, with the shared HS256 secret, or for RS256 with `JwksVerifier`. | Revocation latency equals the access-token lifetime: the service cannot see the grant store, so a revoked token stays valid until it expires. Shorten `access_token` to shorten the window. |
 | Pre-registered | Registration | Your app adds a client to the client store before any request. | The client is claimed and never expires. Use `InMemoryClientStore.add`, or create the record in your own store. |
 | Dynamic | Registration | A client posts to the registration endpoint. | On by default. The client starts unclaimed and expires after `unclaimed_client` unless it completes a code exchange. |
 | Client metadata documents | Registration | The client identifier is an HTTPS URL that serves a JSON document. | Off by default; pass `client_metadata=ClientMetadataConfig()`. Clients are public, with authentication method `none`. |
@@ -81,6 +81,23 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 | RS256 signing | Signing | `signing_key` is an RSA key or PEM, and the server serves `{issuer}/oauth/jwks.json`. | Needs the `rs256` extra. Separate services verify against the JWKS and hold no secret. |
 
 For a separate service, prefer an RSA key: the service verifies tokens against `{issuer}/oauth/jwks.json` and holds no secret.
+
+### Verifying in a separate service
+
+`JwksVerifier` fetches the issuer's JWKS and verifies tokens with no stores and no secret. It requires an RS256 server.
+
+```python
+from fastapi_oauth_server import JwksVerifier
+
+verifier = JwksVerifier(issuer="https://auth.example.com", resource="https://api.example.com/mcp")
+claims = await verifier.verify(token)  # AccessTokenClaims, or None
+```
+
+It holds a fetched key set for 300 s and fetches at most once every 30 s, including after a failure. A token with an unknown `kid` triggers one refresh when the cooldown allows. When it holds no unexpired key set and cannot fetch one, `verify` raises `OAuthError` with status 503, so it fails closed.
+
+The verifier cannot see revocation: a revoked token stays valid until it expires, so revocation latency equals the access-token lifetime.
+
+Where `verifier.verify` is passed as a verification callable, the calling code must map `OAuthError` to its `status_code` (503); a caller that turns any exception into a 500 hides the fail-closed 503.
 
 ### Machine clients
 
@@ -303,7 +320,7 @@ The library guarantees that the `scope` claim of an access token is one space-de
 granted = auth_context["scope"].split()
 ```
 
-The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and a verification callable such as `lambda token: oauth.verify_access_token(token, resource=RESOURCE)`.
+The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and a verification callable such as `lambda token: oauth.verify_access_token(token, resource=RESOURCE)`. In another process, pass `verifier.verify` from a `JwksVerifier` instead; it raises `OAuthError` (503) when keys are unavailable, so see [Verifying in a separate service](#verifying-in-a-separate-service).
 
 ### Responses the framework owns
 

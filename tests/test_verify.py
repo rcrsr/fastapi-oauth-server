@@ -38,8 +38,7 @@ from fastapi_oauth_server.crypto import (
     load_signing_key,
     verify_pkce_s256,
 )
-from fastapi_oauth_server.models import utc_now
-from fastapi_oauth_server.tokens import _INTEGER_CLAIMS, _STRING_CLAIMS, MAX_ACCESS_TOKEN_BYTES
+from fastapi_oauth_server.models import _INTEGER_CLAIMS, _STRING_CLAIMS, MAX_ACCESS_TOKEN_BYTES, utc_now
 
 HS_SECRET = "s" * 32
 CLAIMS: dict[str, object] = {"iss": "https://issuer.test", "sub": "user-1", "aud": "https://rs.test", "exp": 2000000000}

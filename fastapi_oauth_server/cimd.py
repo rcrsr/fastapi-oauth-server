@@ -22,7 +22,6 @@ import ipaddress
 import json
 import logging
 import socket
-import ssl
 import weakref
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +38,7 @@ from fastapi_oauth_server import models
 from fastapi_oauth_server.client_approval import DOCUMENT_PROTECTED_FIELDS, approve_client
 from fastapi_oauth_server.config import ClientMetadataConfig, MetadataResponse, ServerSettings
 from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, AuthMethod, ErrorCode, GrantType
-from fastapi_oauth_server.crypto import hash_token
+from fastapi_oauth_server.crypto import hash_token, tls_context
 from fastapi_oauth_server.errors import OAuthError
 from fastapi_oauth_server.models import CachedClientMetadata, ClientRecord, is_https_url, parse_record, serialize_record
 from fastapi_oauth_server.redirects import validate_registered_redirect_uris
@@ -501,17 +500,6 @@ def _make_transport() -> "httpx.AsyncBaseTransport | None":
     return None
 
 
-@cache
-def _ssl_context() -> ssl.SSLContext:
-    """Return the TLS context shared by every pinned fetch, built on first use.
-
-    Building one loads the CA bundle, so it is built once instead of per request.
-    """
-    import httpx  # deferred: the cimd extra is optional
-
-    return httpx.create_ssl_context(trust_env=False)
-
-
 async def _pinned_fetch(parts: SplitResult, addresses: list[str], config: ClientMetadataConfig) -> MetadataResponse:
     """Fetch over a connection to a vetted address, trying each in order when a connection fails."""
     import httpx  # deferred: the cimd extra is optional
@@ -541,7 +529,7 @@ async def _fetch_from_address(parts: SplitResult, address: str, config: ClientMe
             transport=_make_transport(),
             follow_redirects=False,
             trust_env=False,
-            verify=_ssl_context(),
+            verify=tls_context(),
             timeout=config.timeout.total_seconds(),
         ) as client,
         client.stream(

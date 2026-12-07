@@ -7,7 +7,7 @@
 #   2 stores, bearer
 #   3 redis_store
 #   4 config
-#   5 redirects, metadata, client_approval
+#   5 redirects, metadata, client_approval, jwks
 #   6 cimd
 #   7 registration, authorize, tokens
 #   8 server
@@ -28,6 +28,7 @@ depends_on = [
     "fastapi_oauth_server.config",
     "fastapi_oauth_server.constants",
     "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.jwks",
     "fastapi_oauth_server.models",
     "fastapi_oauth_server.redis_store",
     "fastapi_oauth_server.server",
@@ -87,6 +88,16 @@ depends_on = ["fastapi_oauth_server.constants", "fastapi_oauth_server.errors"]
 [[modules]]
 path = "fastapi_oauth_server.metadata"
 depends_on = ["fastapi_oauth_server.constants", "fastapi_oauth_server.config"]
+
+[[modules]]
+path = "fastapi_oauth_server.jwks"
+depends_on = [
+    "fastapi_oauth_server.config",
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.errors",
+    "fastapi_oauth_server.models",
+]
 
 [[modules]]
 path = "fastapi_oauth_server.client_approval"

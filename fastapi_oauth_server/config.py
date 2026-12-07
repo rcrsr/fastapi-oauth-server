@@ -365,7 +365,7 @@ def validate_config(
         resource_urls = {resource: _resource_metadata_url(resource) for resource in resources}
     problem = _first_problem(
         (
-            lambda: _issuer_problem(issuer),
+            lambda: issuer_problem(issuer),
             lambda: _resources_problem(resources),
             lambda: key_problem,
             lambda: _flow_problem(consent_url, current_user, dynamic_registration, client_metadata, on_grant),
@@ -395,7 +395,7 @@ def validate_config(
         token_url=f"{issuer}{_ENDPOINT_PREFIX}/token",
         register_url=f"{issuer}{_ENDPOINT_PREFIX}/register" if dynamic_registration else None,
         revoke_url=f"{issuer}{_ENDPOINT_PREFIX}/revoke",
-        jwks_url=f"{issuer}{_ENDPOINT_PREFIX}/jwks.json" if algorithm == RS256 else None,
+        jwks_url=jwks_url_for(issuer) if algorithm == RS256 else None,
         loaded_key=loaded_key,
         client_store=(
             client_store
@@ -480,7 +480,7 @@ def _flow_problem(
         return "consent_url is required when current_user is set"
     return _first_problem(
         (
-            lambda: _url_problem("consent_url", consent_url, allow_query=True),
+            lambda: url_problem("consent_url", consent_url, allow_query=True),
             lambda: None if callable(current_user) else "current_user must be callable",
         )
     )
@@ -498,7 +498,13 @@ def _endpoint_routes(base: str, flow_on: bool, dynamic_registration: bool, algor
     return tuple(routes)
 
 
-def _url_problem(name: str, value: object, *, allow_query: bool = False, ascii_only: bool = False) -> str | None:
+def jwks_url_for(issuer: str) -> str:
+    """Return the JWKS URL the server publishes for `issuer`."""
+    return f"{issuer}{_ENDPOINT_PREFIX}/jwks.json"
+
+
+def url_problem(name: str, value: object, *, allow_query: bool = False, ascii_only: bool = False) -> str | None:
+    """Return why `value` is not an acceptable URL for the setting `name`, or None if it is."""
     if not isinstance(value, str) or not value:
         return f"{name} must be a URL string"
     if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F or char == "\\" for char in value):
@@ -528,8 +534,9 @@ def _scheme_host_problem(name: str, parts: SplitResult) -> str | None:
     return None
 
 
-def _issuer_problem(issuer: object) -> str | None:
-    problem = _url_problem("issuer", issuer, ascii_only=True)
+def issuer_problem(issuer: object) -> str | None:
+    """Return why `issuer` is not an acceptable issuer URL, or None if it is."""
+    problem = url_problem("issuer", issuer, ascii_only=True)
     if problem is not None:
         return problem
     return "issuer must not end with a slash" if str(issuer).endswith("/") else None
@@ -539,7 +546,7 @@ def _resources_problem(resources: object) -> str | None:
     if isinstance(resources, str) or not isinstance(resources, Sequence) or not resources:
         return "resources must be a non-empty sequence of URLs"
     for resource in resources:
-        problem = _url_problem("resources", resource, allow_query=True, ascii_only=True)
+        problem = url_problem("resources", resource, allow_query=True, ascii_only=True)
         if problem is not None:
             return f"{problem} (entry {resource!r})" if isinstance(resource, str) else problem
     if len(set(resources)) != len(resources):
