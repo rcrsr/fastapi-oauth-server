@@ -27,8 +27,9 @@ from fastapi_oauth_server.crypto import (
     load_signing_key,
 )
 from fastapi_oauth_server.models import ClientRecord
-from fastapi_oauth_server.redis_store import RedisEphemeralStore
+from fastapi_oauth_server.redis_store import RedisBoundStore
 from fastapi_oauth_server.stores import (
+    DEFAULT_UNCLAIMED_LIFETIME,
     ClientStore,
     EphemeralStore,
     GrantStore,
@@ -134,7 +135,7 @@ class LifetimeConfig:
     access_token: timedelta = timedelta(hours=1)
     refresh_token: timedelta = timedelta(days=30)
     refresh_token_absolute: timedelta | None = None
-    unclaimed_client: timedelta = timedelta(hours=24)
+    unclaimed_client: timedelta = DEFAULT_UNCLAIMED_LIFETIME
 
 
 @dataclass(frozen=True)
@@ -373,7 +374,9 @@ def validate_config(
             lambda: _store_problem("client_store", client_store, ClientStore),
             lambda: _store_problem("grant_store", grant_store, GrantStore),
             lambda: _store_problem("ephemeral_store", ephemeral_store, EphemeralStore),
-            lambda: _bind_problem(ephemeral_store),
+            lambda: _bind_problem("client_store", client_store),
+            lambda: _bind_problem("grant_store", grant_store),
+            lambda: _bind_problem("ephemeral_store", ephemeral_store),
             lambda: _lifetimes_problem(lifetimes),
             lambda: _client_metadata_problem(client_metadata),
             lambda: _hook_problem("normalize_scope", normalize_scope),
@@ -585,15 +588,15 @@ def _store_problem(name: str, store: object, abc_type: type) -> str | None:
     return f"{name} must be an instance of {abc_type.__name__}"
 
 
-def _bind_problem(store: EphemeralStore | None) -> str | None:
-    if not isinstance(store, RedisEphemeralStore):
+def _bind_problem(name: str, store: object) -> str | None:
+    if not isinstance(store, RedisBoundStore):
         return None
     try:
         store.bind()
     except ImportError:
-        return "ephemeral_store needs the redis extra: pip install fastapi-oauth-server[redis]"
+        return f"{name} needs the redis extra: pip install fastapi-oauth-server[redis]"
     except ValueError:
-        return "ephemeral_store could not be bound: the Redis URL is not valid"
+        return f"{name} could not be bound: the Redis URL is not valid"
     return None
 
 

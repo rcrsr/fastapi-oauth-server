@@ -13,12 +13,16 @@ from datetime import UTC, datetime, timedelta
 from fastapi_oauth_server import models
 from fastapi_oauth_server.constants import GrantType
 from fastapi_oauth_server.crypto import constant_time_equals, generate_id, hash_token
-from fastapi_oauth_server.models import ClientRecord, GrantRecord, RefreshTokenRecord
+from fastapi_oauth_server.models import ClientRecord, GrantRecord, RefreshTokenRecord, refresh_token_expiry
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_UNCLAIMED_LIFETIME = timedelta(hours=24)
-_CLIENT_SWEEP_INTERVAL = timedelta(seconds=60)
+DEFAULT_UNCLAIMED_LIFETIME = timedelta(hours=24)
+"""How long a registered client may stay without a grant by default."""
+
+CLIENT_SWEEP_INTERVAL = timedelta(seconds=60)
+"""Longest gap between sweeps of unclaimed clients."""
+
 _EPHEMERAL_SWEEP_FLOOR = 1024
 
 MIN_EPHEMERAL_TTL = timedelta(seconds=1)
@@ -222,7 +226,7 @@ class EphemeralStore(abc.ABC):
 class InMemoryClientStore(ClientStore):
     """Process-local client store; secrets are kept only as SHA-256 hashes."""
 
-    def __init__(self, unclaimed_lifetime: timedelta = _DEFAULT_UNCLAIMED_LIFETIME) -> None:
+    def __init__(self, unclaimed_lifetime: timedelta = DEFAULT_UNCLAIMED_LIFETIME) -> None:
         """Create an empty store.
 
         Args:
@@ -235,7 +239,7 @@ class InMemoryClientStore(ClientStore):
         if unclaimed_lifetime <= timedelta(0):
             raise ValueError("unclaimed_lifetime must be positive")
         self.unclaimed_lifetime = unclaimed_lifetime
-        self._sweep_interval = min(_CLIENT_SWEEP_INTERVAL, unclaimed_lifetime)
+        self._sweep_interval = min(CLIENT_SWEEP_INTERVAL, unclaimed_lifetime)
         self._next_sweep: datetime | None = None
         self._clients: dict[str, ClientRecord] = {}
         self._secret_hashes: dict[str, str] = {}
@@ -315,7 +319,8 @@ class InMemoryGrantStore(GrantStore):
     """Process-local grant and refresh-token store.
 
     Refresh tokens are indexed by grant, and a grant's expired tokens are dropped whenever a token
-    is added to it. Used tokens that have not expired stay for reuse detection.
+    is added to it. A used token stays for reuse detection until a later `add_refresh_token` for its
+    grant drops it after expiry, or `delete_grant` removes it.
     """
 
     def __init__(self) -> None:
@@ -375,7 +380,7 @@ class InMemoryGrantStore(GrantStore):
         """Insert a copy of the refresh token record, dropping expired tokens of the same grant."""
         now = models.utc_now()
         hashes = self._token_hashes_by_grant.setdefault(record.grant_id, set())
-        for token_hash in [h for h in hashes if _refresh_expired(self._refresh_tokens[h], now)]:
+        for token_hash in [h for h in hashes if refresh_token_expiry(self._refresh_tokens[h]) <= now]:
             hashes.discard(token_hash)
             del self._refresh_tokens[token_hash]
         self._refresh_tokens[record.token_hash] = record.model_copy(deep=True)
@@ -399,12 +404,6 @@ class InMemoryGrantStore(GrantStore):
             return False
         self._refresh_tokens[token_hash] = record.model_copy(update={"used_at": used_at.astimezone(UTC)})
         return True
-
-
-def _refresh_expired(record: RefreshTokenRecord, now: datetime) -> bool:
-    if record.expires_at <= now:
-        return True
-    return record.absolute_expires_at is not None and record.absolute_expires_at <= now
 
 
 class InMemoryEphemeralStore(EphemeralStore):

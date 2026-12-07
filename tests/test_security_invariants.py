@@ -804,7 +804,11 @@ def _references(name: str) -> set[tuple[str, str]]:
 @pytest.mark.unit
 def test_compare_digest_appears_only_in_crypto_module() -> None:
     assert {filename for filename, _ in _references("compare_digest")} == {"crypto.py"}
-    assert {filename for filename, _ in _references("constant_time_equals")} <= {"crypto.py", "stores.py"}
+    assert {filename for filename, _ in _references("constant_time_equals")} <= {
+        "crypto.py",
+        "stores.py",
+        "redis_store.py",
+    }
 
 
 class _SpyKey(str):
@@ -879,7 +883,7 @@ def test_jwt_verify_is_called_only_by_the_access_token_and_jwks_decode_paths() -
 def test_no_module_reads_grant_state_to_authenticate_a_bearer_token_outside_the_decode_path() -> None:
     readers = _references("get_grant")
 
-    assert {filename for filename, _ in readers} <= {"tokens.py", "stores.py"}
+    assert {filename for filename, _ in readers} <= {"tokens.py", "stores.py", "redis_store.py"}
     assert {function for filename, function in readers if filename == "tokens.py"} == {
         "decode_access_token",
         "_refresh_grant_id",

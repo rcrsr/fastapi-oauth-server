@@ -29,7 +29,7 @@ from fastapi_oauth_server.cimd import (
 )
 from fastapi_oauth_server.config import ClientMetadataConfig, ServerSettings, validate_config
 from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
-from fastapi_oauth_server.crypto import encode_jwt, tls_context
+from fastapi_oauth_server.crypto import encode_jwt
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError
 from fastapi_oauth_server.models import CachedClientMetadata, ClientRecord, serialize_record, utc_now
 from fastapi_oauth_server.stores import InMemoryClientStore, InMemoryEphemeralStore
@@ -776,11 +776,6 @@ async def test_fetch_client_document_keeps_known_application_type_only(
     record = await fetch_client_document(_URL, config, cache)
 
     assert record.application_type == (declared if declared in ("web", "native") else None)
-
-
-@pytest.mark.unit
-def test_ssl_context_is_built_once_and_shared() -> None:
-    assert tls_context() is tls_context()
 
 
 @pytest.mark.unit

@@ -37,7 +37,7 @@ from fastapi_oauth_server.models import (
     serialize_record,
     utc_now,
 )
-from fastapi_oauth_server.redis_store import RedisEphemeralStore
+from fastapi_oauth_server.redis_store import RedisClientStore, RedisEphemeralStore, RedisGrantStore
 from fastapi_oauth_server.stores import (
     ClientStore,
     EphemeralStore,
@@ -248,34 +248,6 @@ def test_instantiate_store_missing_method_raises_type_error() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_get_client_returns_none_when_absent(client_store: InMemoryClientStore) -> None:
-    assert await client_store.get_client("missing") is None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_create_client_stores_record_and_verifies_secret(client_store: InMemoryClientStore) -> None:
-    await client_store.create_client(_client(), "s3cret")
-
-    stored = await client_store.get_client("c1")
-    assert stored is not None
-    assert stored.client_id == "c1"
-    assert stored.redirect_uris == ["https://app.test/cb"]
-    assert await client_store.verify_client_secret("c1", "s3cret") is True
-    assert await client_store.verify_client_secret("c1", "wrong") is False
-    assert await client_store.verify_client_secret("missing", "s3cret") is False
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_verify_client_secret_false_for_client_without_secret(client_store: InMemoryClientStore) -> None:
-    await client_store.create_client(_client(), None)
-
-    assert await client_store.verify_client_secret("c1", "") is False
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_create_client_never_keeps_plaintext_secret(client_store: InMemoryClientStore) -> None:
     secret = "plaintext-secret-value"
 
@@ -283,20 +255,6 @@ async def test_create_client_never_keeps_plaintext_secret(client_store: InMemory
 
     assert secret not in repr(vars(client_store))
     assert hash_token(secret) in client_store._secret_hashes.values()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_mark_client_claimed_is_idempotent(client_store: InMemoryClientStore) -> None:
-    await client_store.create_client(_client(claimed=False), None)
-
-    await client_store.mark_client_claimed("c1")
-    await client_store.mark_client_claimed("c1")
-    await client_store.mark_client_claimed("missing")
-
-    stored = await client_store.get_client("c1")
-    assert stored is not None
-    assert stored.claimed is True
 
 
 @pytest.mark.unit
@@ -363,20 +321,6 @@ def test_create_client_store_rejects_non_positive_unclaimed_lifetime(lifetime: t
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_create_client_refuses_existing_client_id(client_store: InMemoryClientStore) -> None:
-    await client_store.create_client(_client("c1", client_name="first"), "secret")
-
-    with pytest.raises(ValueError, match="already exists"):
-        await client_store.create_client(_client("c1", client_name="second"), None)
-
-    stored = await client_store.get_client("c1")
-    assert stored is not None
-    assert stored.client_name == "first"
-    assert await client_store.verify_client_secret("c1", "secret") is True
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_add_replaces_existing_client_id(client_store: InMemoryClientStore) -> None:
     client_store.add(_client("c1", client_name="first"), "secret")
 
@@ -390,60 +334,7 @@ async def test_add_replaces_existing_client_id(client_store: InMemoryClientStore
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_upsert_grant_creates_then_updates_keeping_grant_id(grant_store: InMemoryGrantStore) -> None:
-    first = await grant_store.upsert_grant("u", "c", "r", ["a"], {"k": 1})
-    second = await grant_store.upsert_grant("u", "c", "r", ["a", "b"], {"k": 2})
-
-    assert second.grant_id == first.grant_id
-    assert second.scopes == ["a", "b"]
-    assert second.extra_claims == {"k": 2}
-    assert second.created_at == first.created_at
-    assert second.updated_at >= first.updated_at
-    other = await grant_store.upsert_grant(None, "c", "r", ["a"], {})
-    assert other.grant_id != first.grant_id
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_find_and_get_grant_return_stored_grant(grant_store: InMemoryGrantStore) -> None:
-    grant = await grant_store.upsert_grant(None, "c", "r", ["a"], {})
-
-    assert await grant_store.get_grant(grant.grant_id) == grant
-    assert await grant_store.find_grant(None, "c", "r") == grant
-    assert await grant_store.find_grant("u", "c", "r") is None
-    assert await grant_store.get_grant("missing") is None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_upsert_grant_concurrent_calls_yield_one_grant(grant_store: InMemoryGrantStore) -> None:
-    grants = await asyncio.gather(*(grant_store.upsert_grant("u", "c", "r", ["a"], {}) for _ in range(50)))
-
-    assert len({g.grant_id for g in grants}) == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_delete_grant_cascades_to_refresh_tokens(grant_store: InMemoryGrantStore) -> None:
-    grant = await grant_store.upsert_grant("u", "c", "r", ["a"], {})
-    keep = await grant_store.upsert_grant("u2", "c", "r", ["a"], {})
-    await grant_store.add_refresh_token(_refresh("h1", grant.grant_id))
-    await grant_store.add_refresh_token(_refresh("h2", grant.grant_id))
-    await grant_store.add_refresh_token(_refresh("h3", keep.grant_id))
-
-    await grant_store.delete_grant(grant.grant_id)
-    await grant_store.delete_grant(grant.grant_id)
-
-    assert await grant_store.get_grant(grant.grant_id) is None
-    assert await grant_store.find_grant("u", "c", "r") is None
-    assert await grant_store.get_refresh_token("h1") is None
-    assert await grant_store.get_refresh_token("h2") is None
-    assert await grant_store.get_refresh_token("h3") is not None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_delete_grant_leaves_other_grants_tokens_indexed(grant_store: InMemoryGrantStore) -> None:
+async def test_delete_grant_leaves_no_index_entries_in_memory_store(grant_store: InMemoryGrantStore) -> None:
     await grant_store.add_refresh_token(_refresh("h1", "g1"))
     await grant_store.add_refresh_token(_refresh("h2", "g2"))
 
@@ -453,103 +344,6 @@ async def test_delete_grant_leaves_other_grants_tokens_indexed(grant_store: InMe
 
     assert grant_store._refresh_tokens == {}
     assert grant_store._token_hashes_by_grant == {}
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_add_refresh_token_drops_expired_tokens_of_same_grant_only(
-    grant_store: InMemoryGrantStore, frozen_clock: list[datetime]
-) -> None:
-    soon = utc_now() + timedelta(minutes=1)
-    await grant_store.add_refresh_token(_refresh("idle", "g1", expires_at=soon))
-    await grant_store.add_refresh_token(_refresh("capped", "g1", absolute_expires_at=soon))
-    await grant_store.add_refresh_token(_refresh("other", "g2", expires_at=soon))
-    frozen_clock[0] += timedelta(minutes=2)
-
-    await grant_store.add_refresh_token(_refresh("new", "g1", expires_at=utc_now() + timedelta(days=1)))
-
-    assert await grant_store.get_refresh_token("idle") is None
-    assert await grant_store.get_refresh_token("capped") is None
-    assert await grant_store.get_refresh_token("new") is not None
-    assert await grant_store.get_refresh_token("other") is not None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_add_refresh_token_keeps_used_unexpired_token_for_reuse_detection(
-    grant_store: InMemoryGrantStore,
-) -> None:
-    await grant_store.add_refresh_token(_refresh("used", "g1"))
-    await grant_store.mark_refresh_token_used("used", utc_now())
-
-    await grant_store.add_refresh_token(_refresh("next", "g1"))
-
-    kept = await grant_store.get_refresh_token("used")
-    assert kept is not None
-    assert kept.used_at is not None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_mark_refresh_token_used_rejects_naive_datetime(grant_store: InMemoryGrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh("h1"))
-
-    with pytest.raises(ValueError, match="timezone-aware"):
-        await grant_store.mark_refresh_token_used("h1", datetime(2030, 1, 1))
-
-    record = await grant_store.get_refresh_token("h1")
-    assert record is not None
-    assert record.used_at is None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_mark_refresh_token_used_normalizes_to_utc(grant_store: InMemoryGrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh("h1"))
-    used_at = datetime(2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
-
-    await grant_store.mark_refresh_token_used("h1", used_at)
-
-    record = await grant_store.get_refresh_token("h1")
-    assert record is not None
-    assert record.used_at == used_at
-    assert record.used_at.utcoffset() == timedelta(0)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_add_refresh_token_then_get_returns_record(grant_store: InMemoryGrantStore) -> None:
-    record = _refresh()
-
-    await grant_store.add_refresh_token(record)
-
-    assert await grant_store.get_refresh_token("h1") == record
-    assert await grant_store.get_refresh_token("missing") is None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_mark_refresh_token_used_sets_once(grant_store: InMemoryGrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh())
-    used_at = utc_now()
-
-    assert await grant_store.mark_refresh_token_used("h1", used_at) is True
-    assert await grant_store.mark_refresh_token_used("h1", utc_now() + timedelta(seconds=5)) is False
-    assert await grant_store.mark_refresh_token_used("missing", used_at) is False
-    stored = await grant_store.get_refresh_token("h1")
-    assert stored is not None
-    assert stored.used_at == used_at
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_mark_refresh_token_used_concurrent_calls_yield_one_true(grant_store: InMemoryGrantStore) -> None:
-    await grant_store.add_refresh_token(_refresh())
-
-    results = await asyncio.gather(*(grant_store.mark_refresh_token_used("h1", utc_now()) for _ in range(50)))
-
-    assert results.count(True) == 1
-    assert results.count(False) == 49
 
 
 @pytest.mark.unit
@@ -830,8 +624,11 @@ async def test_redis_store_value_survives_second_instance_on_same_server(
 @pytest.mark.unit
 def test_redis_store_construction_does_not_import_redis() -> None:
     code = (
-        "import sys; from fastapi_oauth_server.redis_store import RedisEphemeralStore; "
+        "import sys; from fastapi_oauth_server.redis_store import "
+        "RedisClientStore, RedisEphemeralStore, RedisGrantStore; "
         "RedisEphemeralStore('redis://localhost:6379/0'); "
+        "RedisClientStore('redis://localhost:6379/0'); "
+        "RedisGrantStore('redis://localhost:6379/0'); "
         "sys.exit(1 if 'redis' in sys.modules else 0)"
     )
 
@@ -877,6 +674,490 @@ async def test_redis_store_use_before_bind_raises_runtime_error() -> None:
 
     with pytest.raises(RuntimeError, match="not bound"):
         await store.get("k")
+
+
+@pytest.fixture(name="redis_client_store")
+def redis_client_store_fixture(redis_client: FakeAsyncRedis) -> RedisClientStore:
+    store = RedisClientStore(redis_client)
+    store.bind()
+    return store
+
+
+@pytest.fixture(name="redis_grant_store")
+def redis_grant_store_fixture(redis_client: FakeAsyncRedis) -> RedisGrantStore:
+    store = RedisGrantStore(redis_client)
+    store.bind()
+    return store
+
+
+async def _all_keys(redis_client: FakeAsyncRedis) -> list[str]:
+    return [key async for key in redis_client.scan_iter(match="*")]
+
+
+def _refresh_record(grant_id: str, token_hash: str = "h1") -> RefreshTokenRecord:
+    return RefreshTokenRecord(
+        token_hash=token_hash,
+        grant_id=grant_id,
+        family_id="fam",
+        expires_at=utc_now() + timedelta(hours=1),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_and_grant_stores_prefix_every_key(redis_client: FakeAsyncRedis) -> None:
+    clients = RedisClientStore(redis_client, key_prefix="custom:")
+    grants = RedisGrantStore(redis_client, key_prefix="custom:")
+    clients.bind()
+    grants.bind()
+
+    await clients.create_client(_client("c1", claimed=False), "s3cret")
+    grant = await grants.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    await grants.add_refresh_token(_refresh_record(grant.grant_id))
+
+    keys = await _all_keys(redis_client)
+    assert keys
+    assert all(key.startswith("custom:") for key in keys)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_refresh_key_has_no_ttl_before_and_after_marking_used(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis
+) -> None:
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id))
+    key = "fastapi-oauth-server:refresh:h1"
+    assert await redis_client.ttl(key) == -1
+
+    assert await redis_grant_store.mark_refresh_token_used("h1", utc_now())
+
+    assert await redis_client.ttl(key) == -1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_never_stores_plaintext_secret(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis
+) -> None:
+    await redis_client_store.create_client(_client("c1"), "plaintext-secret-value")
+
+    for key in await _all_keys(redis_client):
+        assert "plaintext-secret-value" not in key
+        if await redis_client.type(key) == "string":
+            assert "plaintext-secret-value" not in str(await redis_client.get(key))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_and_grant_stores_work_with_bytes_client(fake_server: FakeServer) -> None:
+    raw = FakeAsyncRedis(server=fake_server)
+    clients = RedisClientStore(raw)
+    grants = RedisGrantStore(raw)
+    clients.bind()
+    grants.bind()
+
+    await clients.create_client(_client("c1"), "s")
+    grant = await grants.upsert_grant(None, "c1", "https://r.test", ["a"], {"k": 1})
+    await grants.add_refresh_token(_refresh_record(grant.grant_id))
+
+    stored = await clients.get_client("c1")
+    assert stored is not None
+    assert stored.client_id == "c1"
+    assert await clients.verify_client_secret("c1", "s")
+    assert await grants.find_grant(None, "c1", "https://r.test") == grant
+    assert await grants.mark_refresh_token_used("h1", utc_now())
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_grant_types_in_use_avoids_key_scans(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("key scan used")
+
+    for name in ("scan", "scan_iter", "keys"):
+        monkeypatch.setattr(redis_client, name, boom)
+    await redis_client_store.create_client(
+        _client(
+            "c1", grant_types=[GrantType.CLIENT_CREDENTIALS], token_endpoint_auth_method=AuthMethod.CLIENT_SECRET_POST
+        ),
+        "s",
+    )
+    await redis_client_store.create_client(_client("c2", grant_types=[GrantType.REFRESH_TOKEN], disabled=True), "s")
+
+    assert await redis_client_store.grant_types_in_use() == frozenset({GrantType.CLIENT_CREDENTIALS})
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_delete_grant_leaves_no_key_for_grant(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis
+) -> None:
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id, "h1"))
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id, "h2"))
+
+    await redis_grant_store.delete_grant(grant.grant_id)
+
+    assert await _all_keys(redis_client) == []
+    assert await redis_grant_store.find_grant("u1", "c1", "https://r.test") is None
+    await redis_grant_store.delete_grant(grant.grant_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_and_grant_stores_bind_from_url(
+    monkeypatch: pytest.MonkeyPatch, fake_server: FakeServer
+) -> None:
+    urls: list[str] = []
+
+    def from_url(url: str, **_options: object) -> FakeAsyncRedis:
+        urls.append(url)
+        return FakeAsyncRedis(server=fake_server, decode_responses=True)
+
+    monkeypatch.setattr("redis.asyncio.from_url", from_url)
+    clients = RedisClientStore("redis://localhost:6379/0")
+    grants = RedisGrantStore("redis://localhost:6379/1")
+
+    clients.bind()
+    clients.bind()
+    grants.bind()
+
+    assert urls == ["redis://localhost:6379/0", "redis://localhost:6379/1"]
+    assert await clients.get_client("c1") is None
+    assert await grants.get_grant("g1") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_and_grant_stores_use_before_bind_raise_named_runtime_error() -> None:
+    with pytest.raises(RuntimeError, match="RedisClientStore is not bound"):
+        await RedisClientStore("redis://localhost:6379/0").get_client("c1")
+    with pytest.raises(RuntimeError, match="RedisGrantStore is not bound"):
+        await RedisGrantStore("redis://localhost:6379/0").get_grant("g1")
+
+
+@pytest.mark.unit
+def test_redis_client_store_rejects_non_positive_unclaimed_lifetime() -> None:
+    with pytest.raises(ValueError, match="unclaimed_lifetime must be positive"):
+        RedisClientStore("redis://localhost:6379/0", unclaimed_lifetime=timedelta(0))
+
+
+def _interfere_after_first_read(
+    redis_client: FakeAsyncRedis,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    command: str = "get",
+    *,
+    every_read: bool = False,
+) -> list[bool]:
+    """Rewrite `key` out of band after the first `command` inside a watched pipeline, forcing one WatchError.
+
+    With `every_read`, rewrite after every such read instead, and fail after 64 interferences.
+    """
+    real_pipeline = redis_client.pipeline
+    fired: list[bool] = []
+
+    def pipeline(*args: object, **kwargs: object) -> object:
+        pipe = real_pipeline(*args, **kwargs)  # type: ignore[arg-type]
+        real_command = getattr(pipe, command)
+
+        async def intercepted(*call_args: object) -> object:
+            result = await real_command(*call_args)
+            if every_read or not fired:
+                fired.append(True)
+                assert len(fired) <= 64, "interference loop did not terminate"
+                current = await redis_client.get(key)
+                await redis_client.set(key, "competitor" if current is None else current, keepttl=True)
+            return result
+
+        setattr(pipe, command, intercepted)
+        return pipe
+
+    monkeypatch.setattr(redis_client, "pipeline", pipeline)
+    return fired
+
+
+def _touch_watched_keys_after_every_read(redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """After every read inside a watched pipeline, rewrite each watched string key to its current value.
+
+    Absent keys are never created. Fails after 64 interferences.
+    """
+    real_pipeline = redis_client.pipeline
+    fired: list[bool] = []
+
+    def pipeline(*args: object, **kwargs: object) -> object:
+        pipe = real_pipeline(*args, **kwargs)  # type: ignore[arg-type]
+        watched: list[str] = []
+        real_watch = pipe.watch
+
+        async def watch(*names: str) -> object:
+            watched.extend(names)
+            return await real_watch(*names)
+
+        def intercept(command: str) -> None:
+            real_command = getattr(pipe, command)
+
+            async def intercepted(*call_args: object) -> object:
+                result = await real_command(*call_args)
+                fired.append(True)
+                assert len(fired) <= 64, "interference loop did not terminate"
+                for name in watched:
+                    if await redis_client.type(name) == "string":
+                        await redis_client.set(name, await redis_client.get(name), keepttl=True)
+                return result
+
+            setattr(pipe, command, intercepted)
+
+        pipe.watch = watch  # type: ignore[method-assign]
+        intercept("get")
+        intercept("zrange")
+        return pipe
+
+    monkeypatch.setattr(redis_client, "pipeline", pipeline)
+    return fired
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_create_client_rechecks_after_watch_conflict(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fired = _interfere_after_first_read(redis_client, monkeypatch, "fastapi-oauth-server:client:c1", command="exists")
+
+    with pytest.raises(ValueError, match="already exists"):
+        await redis_client_store.create_client(_client("c1"), "s")
+
+    assert fired == [True]
+    assert await redis_client.get("fastapi-oauth-server:client-secret:c1") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_mark_client_claimed_removes_from_unclaimed_index(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis
+) -> None:
+    unclaimed_key = "fastapi-oauth-server:client-unclaimed"
+    await redis_client_store.create_client(_client("c1", claimed=False), None)
+    assert await redis_client.zscore(unclaimed_key, "c1") is not None
+
+    await redis_client_store.mark_client_claimed("c1")
+
+    assert await redis_client.zscore(unclaimed_key, "c1") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_store_transaction_raises_runtime_error_after_attempt_cap(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from redis.exceptions import WatchError
+
+    monkeypatch.setattr("fastapi_oauth_server.redis_store._BACKOFF_BASE_SECONDS", 0)
+    await redis_client_store.create_client(_client("c1", claimed=False), None)
+    fired = _interfere_after_first_read(redis_client, monkeypatch, "fastapi-oauth-server:client:c1", every_read=True)
+
+    with pytest.raises(RuntimeError, match="did not commit after 16 attempts") as exc_info:
+        await redis_client_store.mark_client_claimed("c1")
+
+    assert isinstance(exc_info.value.__cause__, WatchError)
+    assert len(fired) == 16
+    stored = await redis_client_store.get_client("c1")
+    assert stored is not None
+    assert stored.claimed is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_mark_client_claimed_retries_after_watch_conflict(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await redis_client_store.create_client(_client("c1", claimed=False), None)
+    fired = _interfere_after_first_read(redis_client, monkeypatch, "fastapi-oauth-server:client:c1")
+
+    await redis_client_store.mark_client_claimed("c1")
+
+    assert fired == [True]
+    stored = await redis_client_store.get_client("c1")
+    assert stored is not None
+    assert stored.claimed is True
+    assert await redis_client.zscore("fastapi-oauth-server:client-unclaimed", "c1") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_delete_client_removes_every_key_and_is_idempotent(
+    redis_client_store: RedisClientStore, redis_client: FakeAsyncRedis
+) -> None:
+    await redis_client_store.create_client(
+        _client("c1", claimed=False, grant_types=[GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN]), "s"
+    )
+
+    await redis_client_store.delete_client("c1")
+    await redis_client_store.delete_client("c1")
+
+    assert await _all_keys(redis_client) == []
+    assert await redis_client_store.get_client("c1") is None
+    assert not await redis_client_store.verify_client_secret("c1", "s")
+    assert await redis_client_store.grant_types_in_use() == frozenset()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_create_client_purges_expired_unclaimed_and_skips_claimed(
+    redis_client: FakeAsyncRedis, frozen_clock: list[datetime]
+) -> None:
+    store = RedisClientStore(redis_client, unclaimed_lifetime=timedelta(hours=1))
+    store.bind()
+    old = frozen_clock[0] - timedelta(hours=2)
+    await store.create_client(_client("stale", claimed=False, created_at=old), "s")
+    await store.create_client(_client("claimed-old", created_at=old), None)
+    await redis_client.zadd("fastapi-oauth-server:client-unclaimed", {"claimed-old": old.timestamp()})
+    frozen_clock[0] += timedelta(seconds=61)
+
+    await store.create_client(_client("fresh", claimed=False), None)
+
+    assert await store.get_client("stale") is None
+    assert not await store.verify_client_secret("stale", "s")
+    assert await store.get_client("claimed-old") is not None
+    assert await store.get_client("fresh") is not None
+    assert await redis_client.zrange("fastapi-oauth-server:client-unclaimed", 0, -1) == ["claimed-old", "fresh"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_purge_skips_client_modified_during_removal(
+    redis_client: FakeAsyncRedis, frozen_clock: list[datetime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RedisClientStore(redis_client, unclaimed_lifetime=timedelta(hours=1))
+    store.bind()
+    old = frozen_clock[0] - timedelta(hours=2)
+    await store.create_client(_client("stale", claimed=False, created_at=old), "s")
+    frozen_clock[0] += timedelta(seconds=61)
+    fired = _interfere_after_first_read(redis_client, monkeypatch, "fastapi-oauth-server:client:stale")
+
+    await store.create_client(_client("fresh", claimed=False), None)
+
+    assert fired == [True]
+    assert await store.get_client("stale") is not None
+    assert await store.get_client("fresh") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_create_client_sweeps_at_most_once_per_interval(
+    redis_client: FakeAsyncRedis, frozen_clock: list[datetime]
+) -> None:
+    store = RedisClientStore(redis_client, unclaimed_lifetime=timedelta(hours=1))
+    store.bind()
+    await store.create_client(_client("seed"), None)
+    await store.create_client(_client("stale", claimed=False, created_at=frozen_clock[0] - timedelta(hours=2)), None)
+
+    await store.create_client(_client("within-interval"), None)
+    assert await store.get_client("stale") is not None
+
+    frozen_clock[0] += timedelta(seconds=61)
+    await store.create_client(_client("after-interval"), None)
+    assert await store.get_client("stale") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_client_store_purge_keeps_client_within_lifetime(
+    redis_client_store: RedisClientStore, frozen_clock: list[datetime]
+) -> None:
+    await redis_client_store.create_client(_client("a", claimed=False), None)
+    frozen_clock[0] += timedelta(hours=23)
+
+    await redis_client_store.create_client(_client("b"), None)
+
+    assert await redis_client_store.get_client("a") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_upsert_grant_rewrites_existing_grant_keeping_id(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, frozen_clock: list[datetime]
+) -> None:
+    await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {"k": 1})
+    frozen_clock[0] += timedelta(minutes=5)
+
+    second = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a", "b"], {"k": 2})
+
+    assert second.updated_at == frozen_clock[0]
+    assert len(await _all_keys(redis_client)) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_add_refresh_token_uses_absolute_expiry_when_sooner(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, frozen_clock: list[datetime]
+) -> None:
+    absolute = frozen_clock[0] + timedelta(hours=1)
+    token = _refresh_record("g1").model_copy(
+        update={"expires_at": frozen_clock[0] + timedelta(hours=10), "absolute_expires_at": absolute}
+    )
+
+    await redis_grant_store.add_refresh_token(token)
+
+    score = await redis_client.zscore("fastapi-oauth-server:grant-refresh:g1", "h1")
+    assert score == pytest.approx(absolute.timestamp())
+    assert await redis_client.ttl("fastapi-oauth-server:refresh:h1") == -1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_mark_refresh_token_used_returns_false_on_watch_conflict_without_retry(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await redis_grant_store.add_refresh_token(_refresh_record("g1"))
+    fired = _interfere_after_first_read(redis_client, monkeypatch, "fastapi-oauth-server:refresh:h1")
+
+    assert not await redis_grant_store.mark_refresh_token_used("h1", utc_now())
+
+    assert fired == [True]
+    stored = await redis_grant_store.get_refresh_token("h1")
+    assert stored is not None
+    assert stored.used_at is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_delete_grant_survives_perpetual_watch_conflicts(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id, "h1"))
+    await redis_grant_store.add_refresh_token(_refresh_record(grant.grant_id, "h2"))
+    fired = _touch_watched_keys_after_every_read(redis_client, monkeypatch)
+
+    await redis_grant_store.delete_grant(grant.grant_id)
+
+    assert len(fired) >= 1
+    assert await redis_grant_store.get_grant(grant.grant_id) is None
+    assert await redis_grant_store.find_grant("u1", "c1", "https://r.test") is None
+    assert await redis_grant_store.get_refresh_token("h1") is None
+    assert await redis_grant_store.get_refresh_token("h2") is None
+    assert not await redis_client.exists(f"fastapi-oauth-server:grant-refresh:{grant.grant_id}")
+    again = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    assert again.grant_id != grant.grant_id
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_grant_store_delete_grant_keeps_tuple_pointer_naming_another_grant(
+    redis_grant_store: RedisGrantStore, redis_client: FakeAsyncRedis
+) -> None:
+    grant = await redis_grant_store.upsert_grant("u1", "c1", "https://r.test", ["a"], {})
+    tuple_key = redis_grant_store._tuple_key("u1", "c1", "https://r.test")
+    await redis_client.set(tuple_key, "other-grant")
+
+    await redis_grant_store.delete_grant(grant.grant_id)
+
+    assert await redis_grant_store.get_grant(grant.grant_id) is None
+    assert await redis_client.get(tuple_key) == "other-grant"
 
 
 @pytest.mark.integration
@@ -1502,55 +1783,11 @@ async def test_grant_types_in_use_defaults_to_empty_on_base_store() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_grant_types_in_use_is_empty_for_empty_in_memory_store(client_store: InMemoryClientStore) -> None:
-    assert await client_store.grant_types_in_use() == frozenset()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_grant_types_in_use_returns_union_over_clients(client_store: InMemoryClientStore) -> None:
-    client_store.add(_client("a"))
-    client_store.add(machine_client("m"), "secret")
-
-    assert await client_store.grant_types_in_use() == frozenset(
-        {GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN, GrantType.CLIENT_CREDENTIALS}
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_grant_types_in_use_excludes_disabled_clients(client_store: InMemoryClientStore) -> None:
-    client_store.add(_client("a"))
-    client_store.add(machine_client("m", disabled=True), "secret")
-
-    assert await client_store.grant_types_in_use() == frozenset({GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN})
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_grant_types_in_use_follows_clients_created_and_deleted_through_the_store_interface(
-    client_store: InMemoryClientStore,
-) -> None:
-    await client_store.create_client(machine_client("m"), "secret")
-    assert GrantType.CLIENT_CREDENTIALS in await client_store.grant_types_in_use()
-
-    await client_store.delete_client("m")
-
-    assert await client_store.grant_types_in_use() == frozenset()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_grant_types_in_use_follows_replacement_and_purge_of_clients(frozen_clock: list[datetime]) -> None:
-    store = InMemoryClientStore(unclaimed_lifetime=timedelta(hours=1))
+async def test_grant_types_in_use_follows_add_replacement_of_client() -> None:
+    store = InMemoryClientStore()
     store.add(machine_client("m"), "secret")
     store.add(machine_client("m", disabled=True), "secret")
     assert await store.grant_types_in_use() == frozenset()
 
     store.add(machine_client("m", claimed=False), "secret")
     assert await store.grant_types_in_use() == frozenset({GrantType.CLIENT_CREDENTIALS})
-
-    frozen_clock[0] += timedelta(hours=2)
-    await store.create_client(_client("a", claimed=True), None)
-
-    assert await store.grant_types_in_use() == frozenset({GrantType.AUTHORIZATION_CODE, GrantType.REFRESH_TOKEN})

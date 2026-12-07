@@ -14,8 +14,8 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `consent_url` | no | `None` | URL of your consent page. It may carry a query; the server appends `request_id`. Set both or neither. |
 | `current_user` | no | `None` | FastAPI dependency returning the user id or `None`; `def` or `async def`. Set both or neither. |
 | `scopes` | no | `None` | Mapping of scope name to description shown on the consent page. |
-| `client_store` | no | in-memory | A `ClientStore`. |
-| `grant_store` | no | in-memory | A `GrantStore`. |
+| `client_store` | no | in-memory | A `ClientStore`, such as `RedisClientStore`. |
+| `grant_store` | no | in-memory | A `GrantStore`, such as `RedisGrantStore`. |
 | `ephemeral_store` | no | in-memory | An `EphemeralStore`, such as `RedisEphemeralStore`. |
 | `dynamic_registration` | no | derived | Serve the registration endpoint. Defaults to on when `consent_url` and `current_user` are set, off when they are not. `True` without them raises `ValueError`. |
 | `client_metadata` | no | `None` | A `ClientMetadataConfig` turns on client metadata documents. Needs `consent_url` and `current_user`. |
@@ -27,7 +27,7 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `extra_metadata_paths` | no | `()` | Further paths that serve the metadata document. |
 | `protected_resource_metadata` | no | `False` | Serve an RFC 9728 Protected Resource Metadata document for each resource and name it in guard challenges; see [Protecting routes](#protecting-routes). |
 
-When any store is left at its default, the server logs one warning per process: in-memory stores lose clients and grants on restart, and they do not share state between processes. The in-memory stores are for development and single-process use. Use app stores for production, and `RedisEphemeralStore` when more than one process serves requests.
+When any store is left at its default, the server logs one warning per process: in-memory stores lose clients and grants on restart, and they do not share state between processes. The in-memory stores are for development and single-process use. Use app stores for production, and the Redis stores (`RedisClientStore`, `RedisGrantStore`, `RedisEphemeralStore`) when more than one process serves requests.
 
 Every published URL derives from `issuer`; the server never reads `Host` or `X-Forwarded-*` headers. Mounting the router with a prefix is unsupported, because the metadata would then name URLs that do not exist.
 
@@ -62,7 +62,7 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 
 | Extra | Install | Enables |
 |-------|---------|---------|
-| `redis` | `pip install fastapi-oauth-server[redis]` | `RedisEphemeralStore` |
+| `redis` | `pip install fastapi-oauth-server[redis]` | `RedisClientStore`, `RedisGrantStore`, `RedisEphemeralStore` |
 | `cimd` | `pip install fastapi-oauth-server[cimd]` | The built-in fetcher for client metadata documents |
 | `rs256` | `pip install fastapi-oauth-server[rs256]` | RSA signing keys, the JWKS endpoint, and `JwksVerifier` (also installs `httpx`) |
 
@@ -194,9 +194,11 @@ A grant is the single record for one user, client, and resource. A machine grant
 
 `EphemeralStore` holds pending requests, authorization codes, short-lived records of redeemed codes (code hash to grant id, kept for the rest of the code's lifetime), and cached client metadata documents under a time-to-live. `get_and_delete` must return a value to exactly one concurrent caller, and `set_if_absent(key, value, ttl)` must store only when the key is absent, returning `True` to exactly one concurrent caller and never overwriting; a pending request's user binding relies on it. An expired key counts as absent, and `ttl` must be positive: a shorter or non-positive `ttl` is raised to one second. Values must not be evicted before their TTL, because a pending request and its user binding live under separate keys, and an independently evicted binding lets another signed-in holder of the request reference bind it; for Redis, use `maxmemory-policy noeviction`. With several processes, use `RedisEphemeralStore` (Redis 6.2 or later, for `GETDEL`; `set_if_absent` uses `SET NX EX`).
 
+`RedisClientStore` and `RedisGrantStore` also need Redis 6.2 or later and `maxmemory-policy noeviction`: client, grant and refresh-token keys carry no TTL, so eviction would silently delete clients, grants and the used refresh tokens reuse detection relies on. `create_client`, `mark_client_claimed`, `upsert_grant` and `add_refresh_token` raise `RuntimeError` after 16 conflicting attempts; `delete_grant` and `delete_client` never retry, and a conflicting `mark_refresh_token_used` returns False. An abandoned grant keeps its refresh tokens in Redis until a token is added to it or it is deleted; sweeping abandoned grants with `delete_grant` is the app's job, so size Redis memory for the grants it keeps. Redis Cluster is not supported. All three Redis stores can share one `redis.asyncio.Redis` client.
+
 ### Sweeping unclaimed clients
 
-A dynamically registered client is created with `claimed=False` and becomes claimed at its first successful code exchange. When the server looks up an unclaimed client older than `LifetimeConfig.unclaimed_client`, it calls `ClientStore.delete_client` and treats the client as unknown. The in-memory store sweeps expired unclaimed clients at most once a minute, on a later `create_client`; its `create_client` refuses an existing `client_id`, while `add` replaces one.
+A dynamically registered client is created with `claimed=False` and becomes claimed at its first successful code exchange. When the server looks up an unclaimed client older than `LifetimeConfig.unclaimed_client`, it calls `ClientStore.delete_client` and treats the client as unknown. The in-memory store sweeps expired unclaimed clients at most once a minute, on a later `create_client`; its `create_client` refuses an existing `client_id`, while `add` replaces one. `RedisClientStore` sweeps unclaimed clients the same way, but has no `add`: seed it with `create_client` and handle the `ValueError` it raises for an existing client. Set its `unclaimed_lifetime` to match `LifetimeConfig.unclaimed_client`.
 
 An app store that never sees that lookup should sweep periodically. A row is eligible when both conditions hold:
 

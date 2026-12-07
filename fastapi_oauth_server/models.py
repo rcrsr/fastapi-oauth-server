@@ -118,6 +118,13 @@ class RefreshTokenRecord(BaseModel):
     used_at: UtcDatetime | None = None
 
 
+def refresh_token_expiry(record: RefreshTokenRecord) -> datetime:
+    """The instant the refresh token stops being usable: the earlier of `expires_at` and any absolute limit."""
+    if record.absolute_expires_at is None:
+        return record.expires_at
+    return min(record.expires_at, record.absolute_expires_at)
+
+
 class AccessTokenClaims(TypedDict):
     """Claims of an issued access token; extra grant-hook claims ride along beside these keys.
 

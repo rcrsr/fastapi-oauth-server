@@ -39,6 +39,7 @@ from fastapi_oauth_server.models import (
     RefreshTokenRecord,
     has_access_token_claim_shape,
     parse_record,
+    refresh_token_expiry,
 )
 from fastapi_oauth_server.stores import code_grant_key, code_key
 
@@ -145,7 +146,7 @@ class TokenEndpoint:
         if record is None:
             return None
         now = models.utc_now()
-        if record.expires_at <= now or (record.absolute_expires_at is not None and record.absolute_expires_at <= now):
+        if refresh_token_expiry(record) <= now:
             return None
         grant = await grants.get_grant(record.grant_id)
         if grant is None or grant.client_id != client.client_id:
@@ -334,7 +335,7 @@ class TokenEndpoint:
             await grants.delete_grant(grant.grant_id)
             raise OAuthError(ErrorCode.INVALID_GRANT)
         now = models.utc_now()
-        if record.expires_at <= now or (record.absolute_expires_at is not None and record.absolute_expires_at <= now):
+        if refresh_token_expiry(record) <= now:
             raise OAuthError(ErrorCode.INVALID_GRANT)
         scopes = self._refresh_scopes(form, grant)
         if not await grants.mark_refresh_token_used(token_hash, now):
