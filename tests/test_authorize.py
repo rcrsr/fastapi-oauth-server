@@ -2610,3 +2610,44 @@ async def test_decision_denial_with_invalid_context_is_refused_as_invalid_reques
     assert response.status_code == 400
     assert response.json()["error"] == "invalid_request"
     assert hook.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/oauth/authorize"),
+        ("GET", "/oauth/authorize/requests/x"),
+        ("POST", "/oauth/authorize/decision"),
+    ],
+)
+async def test_authorize_routes_answer_404_when_flow_off(
+    method: str,
+    path: str,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    off: ServerKwargs = {"consent_url": None, "current_user": None}
+    app = FastAPI()
+    app.include_router(OAuthServer(**(server_kwargs | off)).router)
+    http = make_client(app)
+
+    response = await http.request(method, path)
+
+    assert response.status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_route_absent_when_flow_omitted(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    off: ServerKwargs = {"consent_url": None, "current_user": None}
+    app = FastAPI()
+    app.include_router(OAuthServer(**(server_kwargs | off)).router)
+
+    response = await make_client(app).post("/oauth/register", json={})
+
+    assert response.status_code == 404

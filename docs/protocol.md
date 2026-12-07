@@ -11,14 +11,16 @@ Endpoint paths below assume an issuer with no path. With an issuer such as `http
 | Endpoint | Method and path | Success |
 |----------|-----------------|---------|
 | Metadata | `GET /.well-known/oauth-authorization-server{issuer path}`, `GET /.well-known/openid-configuration{issuer path}`, and `GET {issuer path}/.well-known/openid-configuration` when the issuer has a path | 200 JSON |
-| Authorization | `GET /oauth/authorize` | 302 to the consent page |
-| Pending request details | `GET /oauth/authorize/requests/{request_id}` | 200 JSON |
-| Consent decision | `POST /oauth/authorize/decision` | 200 JSON |
+| Authorization (flow on only) | `GET /oauth/authorize` | 302 to the consent page |
+| Pending request details (flow on only) | `GET /oauth/authorize/requests/{request_id}` | 200 JSON |
+| Consent decision (flow on only) | `POST /oauth/authorize/decision` | 200 JSON |
 | Token | `POST /oauth/token` | 200 JSON |
 | Revocation | `POST /oauth/revoke` | 200, empty body |
 | Registration | `POST /oauth/register` (when dynamic registration is on) | 201 JSON |
 | JWKS | `GET /oauth/jwks.json` (RS256 only) | 200 JSON |
 | Protected Resource Metadata | `GET /.well-known/oauth-protected-resource{resource path}` for each configured resource, when `protected_resource_metadata` is on; a resource with no path or `/` uses the bare suffix | 200 JSON |
+
+"Flow on" means `consent_url` and `current_user` are set. Without them the three authorization endpoints are not served.
 
 Every response, the JWKS included, carries `Cache-Control: no-store`. Every request body is limited to 16 KiB.
 
@@ -74,6 +76,8 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 | `authorization_code` | `code`, `redirect_uri` (when the request carried one), `code_verifier`, optional `resource` and `scope` |
 | `refresh_token` | `refresh_token`, optional `scope` (a subset of the grant) and `resource` |
 | `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id` and `sub_type` is `client`. A sent `scope` outside the client's ceiling, or any sent `scope` when neither the client `scope` nor `scopes` is set, is `invalid_scope` |
+
+When the flow is off, `authorization_code` and `refresh_token` answer 400 `unsupported_grant_type`.
 
 A refresh without `scope` returns every scope the grant holds, including scopes added by a later step-up authorization of the same tuple. A client whose registered grant types lack `refresh_token` receives no `refresh_token` in the response.
 
@@ -149,6 +153,8 @@ The `invalid_token` and `insufficient_scope` rows do not use the JSON body above
 | `authorization_response_iss_parameter_supported` | `true` |
 | `client_id_metadata_document_supported` | `true`; only when client metadata documents are on |
 | `scopes_supported` | The configured scope names; only when `scopes` is non-empty |
+
+With the flow off (no `consent_url` and `current_user`), these fields change: `authorization_endpoint`, `response_modes_supported`, `code_challenge_methods_supported`, and `authorization_response_iss_parameter_supported` are omitted; `response_types_supported` is `[]`; `grant_types_supported` is `["client_credentials"]` when `ClientStore.grant_types_in_use()` includes it, otherwise `[]`, so a fresh flow-off server lists no grant types until a `client_credentials` client is registered.
 
 Every URL derives from the configured issuer, never from request headers.
 

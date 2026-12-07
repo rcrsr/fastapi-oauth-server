@@ -945,7 +945,12 @@ _FORBIDDEN_NAME_PARTS = (
 
 def _configuration_names() -> list[str]:
     names = [name for name in inspect.signature(OAuthServer.__init__).parameters if name != "self"]
-    for cls in (config.LifetimeConfig, config.ClientMetadataConfig, config.ServerSettings):
+    for cls in (
+        config.LifetimeConfig,
+        config.ClientMetadataConfig,
+        config.AuthorizationCodeSettings,
+        config.ServerSettings,
+    ):
         names += [field.name for field in dataclasses.fields(cls)]
     return names
 
@@ -962,7 +967,7 @@ def test_no_constructor_argument_or_config_field_names_a_mandated_check() -> Non
 def test_only_opt_in_features_are_boolean_constructor_switches() -> None:
     parameters = inspect.signature(OAuthServer.__init__).parameters
 
-    assert [name for name, p in parameters.items() if p.annotation is bool] == [
+    assert [name for name, p in parameters.items() if p.annotation in (bool, bool | None)] == [
         "dynamic_registration",
         "protected_resource_metadata",
     ]
@@ -1493,12 +1498,17 @@ def test_constructor_parameters_and_settings_fields_match_the_reviewed_lists() -
         "extra_metadata_paths",
         "protected_resource_metadata",
     ]
-    assert fields == [
-        "issuer",
-        "issuer_path",
+    assert [field.name for field in dataclasses.fields(config.AuthorizationCodeSettings)] == [
+        "consent_url",
+        "current_user",
         "authorize_url",
         "consent_details_base_url",
         "decision_url",
+    ]
+    assert fields == [
+        "issuer",
+        "issuer_path",
+        "authorization_code_flow",
         "token_url",
         "register_url",
         "revoke_url",
@@ -1512,8 +1522,6 @@ def test_constructor_parameters_and_settings_fields_match_the_reviewed_lists() -
         "client_metadata",
         "scopes",
         "resources",
-        "consent_url",
-        "current_user",
         "normalize_scope",
         "approve_registration",
         "on_grant",
@@ -1522,3 +1530,15 @@ def test_constructor_parameters_and_settings_fields_match_the_reviewed_lists() -
         "metadata_paths",
         "resource_metadata_urls",
     ]
+
+
+@pytest.mark.unit
+def test_authorization_code_flow_is_read_from_one_settings_field() -> None:
+    assert {file for file, _ in _references("authorization_code_flow")} == {
+        "config.py",
+        "metadata.py",
+        "tokens.py",
+        "server.py",
+    }
+    assert "authorize.py" not in {file for file, _ in _references("cast")}
+    assert _references("_authorize_urls") == set()

@@ -85,8 +85,8 @@ class ServerKwargs(TypedDict, total=False):
     issuer: str
     resources: Sequence[str]
     signing_key: str | bytes | RSAPrivateKey
-    consent_url: str
-    current_user: Callable[..., str | None] | Callable[..., Awaitable[str | None]]
+    consent_url: str | None
+    current_user: Callable[..., str | None] | Callable[..., Awaitable[str | None]] | None
     scopes: Mapping[str, str] | None
     client_store: ClientStore | None
     grant_store: GrantStore | None

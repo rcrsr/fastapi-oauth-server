@@ -830,3 +830,46 @@ def test_validate_config_accepts_template_or_percent_resource_path_when_metadata
     settings = _settings(resources=[resource])
 
     assert settings.resources == (resource,)
+
+
+_FLOW_OFF_DOCUMENT: dict[str, object] = {
+    "issuer": "https://auth.example.com",
+    "token_endpoint": "https://auth.example.com/oauth/token",
+    "revocation_endpoint": "https://auth.example.com/oauth/revoke",
+    "response_types_supported": [],
+    "grant_types_supported": [],
+    "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+    "revocation_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+}
+
+
+@pytest.mark.unit
+def test_build_metadata_omits_authorization_fields_when_flow_off() -> None:
+    document = build_metadata(_settings(consent_url=None, current_user=None, dynamic_registration=False))
+
+    assert document == _FLOW_OFF_DOCUMENT
+
+
+@pytest.mark.unit
+def test_build_metadata_lists_only_client_credentials_when_flow_off_and_in_use() -> None:
+    settings = _settings(consent_url=None, current_user=None, dynamic_registration=False)
+
+    document = build_metadata(settings, advertise_client_credentials=True)
+
+    assert document == {**_FLOW_OFF_DOCUMENT, "grant_types_supported": ["client_credentials"]}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_metadata_serves_client_credentials_only_document_when_flow_off(
+    server_kwargs: ServerKwargs, make_client: Callable[[FastAPI], httpx2.AsyncClient]
+) -> None:
+    store = InMemoryClientStore()
+    store.add(machine_client(), "secret")
+    off: ServerKwargs = {"consent_url": None, "current_user": None, "dynamic_registration": False}
+    app = FastAPI()
+    app.include_router(OAuthServer(**(server_kwargs | {"client_store": store} | off)).router)
+
+    response = await make_client(app).get("/.well-known/oauth-authorization-server")
+
+    assert response.json() == {**_FLOW_OFF_DOCUMENT, "grant_types_supported": ["client_credentials"]}

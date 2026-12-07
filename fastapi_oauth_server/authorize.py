@@ -385,11 +385,12 @@ def _redirect_url_response(url: str) -> Response:
     return JSONResponse({"redirect_url": url}, headers=_NO_STORE_HEADERS)
 
 
-def build_authorize_handler(settings: ServerSettings) -> Callable[[Request], Awaitable[Response]]:
+def build_authorize_handler(settings: ServerSettings, *, consent_url: str) -> Callable[[Request], Awaitable[Response]]:
     """Build the `GET /authorize` handler.
 
     Args:
         settings: The validated server settings.
+        consent_url: Consent page URL the request is redirected to.
 
     Returns:
         A coroutine handling the request; it raises `OAuthError` for failures that render the
@@ -413,7 +414,7 @@ def build_authorize_handler(settings: ServerSettings) -> Callable[[Request], Awa
         request_id = generate_id()
         await settings.ephemeral_store.set(pending_key(request_id), serialize_record(pending), EPHEMERAL_LIFETIME)
         return RedirectResponse(
-            build_redirect(settings.consent_url, {"request_id": request_id}),
+            build_redirect(consent_url, {"request_id": request_id}),
             status_code=302,
             headers=_NO_STORE_HEADERS,
         )

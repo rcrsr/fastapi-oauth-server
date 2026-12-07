@@ -2015,3 +2015,47 @@ async def test_refresh_treats_tab_separated_scope_as_one_unknown_token(
     )
 
     _assert_error(response, 400, "invalid_scope")
+
+
+def _flow_off_client(
+    server_kwargs: ServerKwargs,
+    clients: InMemoryClientStore,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> httpx2.AsyncClient:
+    off: ServerKwargs = {"consent_url": None, "current_user": None, "dynamic_registration": False}
+    server = OAuthServer(**(server_kwargs | {"client_store": clients} | off))
+    app = FastAPI()
+    app.include_router(server.router)
+    return make_client(app)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
+async def test_token_rejects_user_grants_with_unsupported_grant_type_when_flow_off(
+    grant_type: str,
+    server_kwargs: ServerKwargs,
+    clients: InMemoryClientStore,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    http = _flow_off_client(server_kwargs, clients, make_client)
+
+    response = await http.post(_TOKEN, data={"grant_type": grant_type, "client_id": "conf", "client_secret": _SECRET})
+
+    _assert_error(response, 400, "unsupported_grant_type")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_token_issues_client_credentials_token_when_flow_off(
+    server_kwargs: ServerKwargs,
+    clients: InMemoryClientStore,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    clients.add(_machine_client(), _SECRET)
+    http = _flow_off_client(server_kwargs, clients, make_client)
+
+    response = await _machine_token(http)
+
+    assert response.status_code == 200
+    assert response.json()["token_type"] == "Bearer"

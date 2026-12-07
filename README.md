@@ -9,7 +9,7 @@ An embedded OAuth 2.1 authorization server for FastAPI apps. It issues tokens fo
 
 ## Why fastapi-oauth-server
 
-- **A router in the app you already run.** One `include_router()` call serves every endpoint; see the [quickstart](docs/quickstart.md).
+- **A router in the app you already run.** One `include_router()` call serves every endpoint you enable; see the [quickstart](docs/quickstart.md).
 - **Your users stay yours.** Sign-in and sessions stay in your app; the server reads `current_user` and sends users to your `consent_url`; see the [guide](docs/guide.md#consent-page).
 - **Nothing new to install.** Only FastAPI and Pydantic are required; `redis`, `cimd`, and `rs256` are opt-in extras; see the [guide](docs/guide.md#extras).
 - **Ready for MCP clients.** Dynamic registration and client metadata documents connect ChatGPT, Claude, and others; see the [protocol](docs/protocol.md#client-metadata-documents).

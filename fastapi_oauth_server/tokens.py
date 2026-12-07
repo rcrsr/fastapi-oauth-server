@@ -56,15 +56,19 @@ class TokenEndpoint:
     """The token endpoint of one server, with its grant registry."""
 
     def __init__(self, settings: ServerSettings) -> None:
-        """Create the endpoint with the authorization_code, refresh_token, and client_credentials grants registered.
+        """Create the endpoint with its grants registered.
+
+        The authorization_code and refresh_token grants are registered only when the authorization code
+        flow is on; client_credentials is always registered.
 
         Args:
             settings: The validated server settings.
         """
         self._settings = settings
         self._handlers: dict[str, GrantHandler] = {}
-        self._register(GrantType.AUTHORIZATION_CODE.value, self._authorization_code)
-        self._register(GrantType.REFRESH_TOKEN.value, self._refresh_token)
+        if settings.authorization_code_flow is not None:
+            self._register(GrantType.AUTHORIZATION_CODE.value, self._authorization_code)
+            self._register(GrantType.REFRESH_TOKEN.value, self._refresh_token)
         self._register(GrantType.CLIENT_CREDENTIALS.value, self._client_credentials)
 
     def _register(self, grant_type: str, handler: GrantHandler) -> None:

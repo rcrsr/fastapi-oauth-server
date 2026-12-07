@@ -27,7 +27,7 @@ ISSUER = "https://auth.example.com"
 REDIRECT = "https://client.example.com/callback"
 SESSION = {"cookie": "session_user=u1"}
 EXPECTED_SYMBOL_COUNT = 27
-QUICKSTART_SHA256 = "3fcacd3cf506258e9dde23e512f930e6fd59e710f1fdf47917e24bc64e2fc956"
+QUICKSTART_SHA256 = "17994fca3ae9954cacd03db45c6b2c952bd525168753bfbf611ae4286fab8933"
 
 
 def _read(relative: str) -> str:
@@ -221,6 +221,14 @@ def test_quickstart_page_is_unchanged_from_the_pinned_digest() -> None:
 
 
 @pytest.mark.unit
+def test_docs_pages_do_not_claim_the_package_has_no_release() -> None:
+    pages = sorted((ROOT / "docs").glob("*.md"))
+
+    assert pages
+    assert [page.name for page in pages if "no release" in page.read_text().lower()] == []
+
+
+@pytest.mark.unit
 def test_readme_first_paragraph_names_rest_apis_and_mcp_clients() -> None:
     paragraph = re.search(r"^# .*?\n\n(?:\[!\[.*?\n\n)?(.+?)\n\n", _read("README.md"), flags=re.DOTALL)
 
@@ -259,6 +267,28 @@ def test_guide_grant_row_states_user_refresh_resource_and_redirects(label: str, 
     assert len(rows) == 1
     for statement in statements:
         assert statement in rows[0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("row_start", "statement"),
+    [
+        (
+            "| `dynamic_registration` |",
+            "Defaults to on when `consent_url` and `current_user` are set, off when they are not.",
+        ),
+        ("| `client_metadata` |", "Needs `consent_url` and `current_user`."),
+        ("| `on_grant` |", "Needs `consent_url` and `current_user`."),
+        ("| `approve_registration` |", "Needs `dynamic_registration` or `client_metadata`."),
+        ("| Client credentials only |", "Omit `consent_url` and `current_user`"),
+    ],
+)
+def test_guide_configuration_row_states_its_dependency(row_start: str, statement: str) -> None:
+    lines = _read("docs/guide.md").splitlines()
+    rows = [line for line in lines if line.startswith(row_start) and ("| no |" in line or "| Mode |" in line)]
+
+    assert len(rows) == 1
+    assert statement in rows[0]
 
 
 @pytest.mark.unit
