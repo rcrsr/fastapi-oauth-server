@@ -346,12 +346,12 @@ def test_changelog_keeps_breaking_rule_and_every_breaking_entry_has_migration_an
 
 
 @pytest.mark.unit
-def test_changelog_unreleased_holds_breaking_entry_naming_client_record_and_redirect_uris() -> None:
+def test_changelog_0_1_0_holds_breaking_entry_naming_client_record_and_redirect_uris() -> None:
     changelog = _read("CHANGELOG.md")
-    unreleased = re.search(r"^## \[Unreleased\]\s*$(.*?)(?=^## \[|\Z)", changelog, flags=re.DOTALL | re.MULTILINE)
-    assert unreleased is not None
+    section = re.search(r"^## \[0\.1\.0\][^\n]*$(.*?)(?=^## \[|\Z)", changelog, flags=re.DOTALL | re.MULTILINE)
+    assert section is not None
 
-    entries = [line for line in unreleased.group(1).splitlines() if "**BREAKING**" in line]
+    entries = [line for line in section.group(1).splitlines() if "**BREAKING**" in line]
 
     assert any("`ClientRecord" in entry and "`redirect_uris`" in entry for entry in entries)
 
