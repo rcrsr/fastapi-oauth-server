@@ -409,3 +409,78 @@ def test_package_imports_without_optional_extras_installed() -> None:
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT, check=False)
 
     assert result.returncode == 0, result.stderr
+
+
+MOVED_EDGE_CASE_SENTINELS = (
+    "The scope ceiling is the client's `scope` tokens",
+    "share one `grant_id`",
+    "so it never advertises the grant",
+    "`Set-Cookie`, and `Location` headers are dropped",
+    "an extra protected field beside the ones above",
+)
+
+
+@pytest.mark.unit
+def test_protocol_page_holds_moved_machine_client_and_hook_edge_cases() -> None:
+    protocol = _read("docs/protocol.md")
+    guide = _read("docs/guide.md")
+
+    missing = [phrase for phrase in MOVED_EDGE_CASE_SENTINELS if phrase not in protocol]
+    duplicated = [phrase for phrase in MOVED_EDGE_CASE_SENTINELS if phrase in guide]
+
+    assert missing == []
+    assert duplicated == []
+
+
+def _heading_slugs(markdown: str) -> set[str]:
+    without_fences = re.sub(r"```.*?```", "", markdown, flags=re.DOTALL)
+    slugs = set()
+    for title in re.findall(r"^#{1,6}\s+(.+?)\s*#*\s*$", without_fences, flags=re.MULTILINE):
+        slug = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+        candidate, suffix = slug, 0
+        while candidate in slugs:
+            suffix += 1
+            candidate = f"{slug}-{suffix}"
+        slugs.add(candidate)
+    return slugs
+
+
+@pytest.mark.unit
+def test_heading_slugs_suffix_duplicate_headings_like_github() -> None:
+    markdown = "## A\n\ntext\n\n```\n## A\n```\n\n## A\n"
+
+    assert _heading_slugs(markdown) == {"a", "a-1"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("page", "heading", "phrase"),
+    [
+        ("docs/guide.md", "### approve_registration", "HTTPS document URL"),
+        ("docs/guide.md", "### approve_registration", "opaque generated id"),
+        ("docs/guide.md", "### Machine clients", "configure `scopes`"),
+        ("docs/protocol.md", "### Client credentials grant", "before `normalize_scope` runs"),
+        ("docs/protocol.md", "### Hook refusals", "answers as a refused document does"),
+        ("docs/protocol.md", "### Registration approval", "answers as a refused document does"),
+    ],
+)
+def test_docs_keep_task_guidance_dropped_by_the_move(page: str, heading: str, phrase: str) -> None:
+    text = _read(page)
+    match = re.search(rf"^{re.escape(heading)}\s*$(.*?)(?=^#{{2,3}} |\Z)", text, flags=re.DOTALL | re.MULTILINE)
+
+    assert match is not None
+    assert phrase in " ".join(match.group(1).split())
+    assert all(phrase not in sentinel for sentinel in MOVED_EDGE_CASE_SENTINELS)
+
+
+@pytest.mark.unit
+def test_docs_links_resolve_to_headings() -> None:
+    pages = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+    unresolved = []
+    for page in pages:
+        for target, fragment in re.findall(r"\]\(([\w./-]*\.md)?#([^)\s]+)\)", page.read_text()):
+            target_page = (page.parent / target).resolve() if target else page
+            if fragment not in _heading_slugs(target_page.read_text()):
+                unresolved.append(f"{page.name} -> {target}#{fragment}")
+
+    assert unresolved == []

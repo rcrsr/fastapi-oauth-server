@@ -98,6 +98,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 - [Protocol Reference](docs/protocol.md): endpoints, wire formats, and error codes
 - [API Reference](docs/reference.md): all 27 exports
 - [Example](examples/rest_api.py): a REST API protected with `client_credentials`
+- [Consent page example](examples/consent_page.py): sign-in and consent for the authorization code flow
 - [Changelog](CHANGELOG.md): release notes and breaking changes
 
 ## Companion package

@@ -75,7 +75,7 @@ Both consent endpoints authenticate through the `current_user` dependency and an
 |-------|------------|
 | `authorization_code` | `code`, `redirect_uri` (when the request carried one), `code_verifier`, optional `resource` and `scope` |
 | `refresh_token` | `refresh_token`, optional `scope` (a subset of the grant) and `resource` |
-| `client_credentials` | Optional `resource` and `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id` and `sub_type` is `client`. A sent `scope` outside the client's ceiling, or any sent `scope` when neither the client `scope` nor `scopes` is set, is `invalid_scope` |
+| `client_credentials` | `resource` (optional when one is configured, selects the resource) and optional `scope`; the client must hold a secret method (`none` is `unauthorized_client`) and the grant. The response has no `refresh_token`; `sub` equals the `client_id` and `sub_type` is `client`. A sent `scope` outside the client's ceiling, or any sent `scope` when neither the client `scope` nor `scopes` is set, is `invalid_scope` |
 
 When the flow is off, `authorization_code` and `refresh_token` answer 400 `unsupported_grant_type`.
 
@@ -97,6 +97,17 @@ Members an `on_grant` hook returned also appear in this response body.
 
 Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their claims are `iss`, `sub`, `aud`, `client_id`, `scope` (one space-delimited string), `jti`, `iat`, `exp`, `grant_id`, and `sub_type` (`user` when `sub` is a user id, `client` for a `client_credentials` token; verification refuses a token without one of these values), plus any claims an `on_grant` hook returned. The default lifetime is 1 hour. Refresh tokens last 30 days by default, rotate on every use, and a reused token revokes the grant. Rotation is not idempotent: if issuance fails after the presented token is marked used, a retry presents a used token and deletes the grant (fail closed). An authorization code lasts 10 minutes and works once; presenting a redeemed code again is `invalid_grant`, and when the same client presents it, also deletes the grant that code produced, so its tokens stop working. That revocation covers replays that start after the first redemption has finished; a second redemption racing the first is refused but revokes nothing. An access token over 8 KiB is never issued; the endpoint answers `server_error`.
 
+### Client credentials grant
+
+- The scope ceiling is the client's `scope` tokens. When the client's `scope` is `None`, the ceiling is the configured `scopes` names, and when neither is set, there is no ceiling. An empty `scopes={}` mapping counts as configured: a client without a registered `scope` then has an empty ceiling, and `scopes_supported` is omitted from metadata.
+- When `scope` is omitted or blank, the token carries the client's `scope` in registered order, or `""` when it is `None`, and `normalize_scope` is not called.
+- When `scope` is sent, a value outside the ceiling, or any value when there is no ceiling, fails with `invalid_scope` before `normalize_scope` runs. Otherwise the hook receives the de-duplicated list, and its result is checked against the ceiling again. Unlike authorize, which runs the hook only when `scope` is omitted or holds an unknown value, the token endpoint runs it whenever a sent `scope` passes the ceiling, even when every value is a known scope.
+- A `normalize_scope` refusal at `/token` returns its code and status as JSON.
+- A client with no ceiling obtains no scope. `require_token(scopes=[...])` names such a scope only for user clients.
+- Any confidential `client_credentials` client may get a token for any configured resource, as authorize clients may. There is no per-client resource list: use separate servers, or check `aud` or the client id in the route when it matters.
+- A machine grant has `user_id=None`, runs no `on_grant` hook (its extra claims are empty), and all `client_credentials` tokens for one client and resource share one `grant_id`, so revoking one token revokes them all. A revoke that lands while a token request is being served makes that request fail with `invalid_grant` instead of returning a token that verification would reject.
+- The server lists `client_credentials` in `grant_types_supported` only when `ClientStore.grant_types_in_use()` includes it (see [Metadata fields](#metadata-fields)). `InMemoryClientStore` reports it automatically. An app store inherits an empty default, so it never advertises the grant; override `grant_types_in_use` to return the grant types of stored, enabled clients. The grant works either way. The server awaits `grant_types_in_use` on every metadata request, so keep it cheap or cache it in the app; if it raises, the metadata request fails with a 500 `server_error`.
+
 ### Revocation endpoint
 
 `POST /oauth/revoke` takes `token` and an optional `token_type_hint`, with client authentication as at the token endpoint. A live refresh or access token issued to the client deletes its grant. An already rotated refresh token of the client also deletes the grant, as reuse does at the token endpoint. Every other token outcome returns 200 with an empty body and changes nothing.
@@ -106,6 +117,14 @@ Access tokens are JWTs signed with HS256 or RS256, chosen by the key type. Their
 `POST /oauth/register` requires `Content-Type: application/json` (any other media type is `invalid_client_metadata`) and takes a JSON object of RFC 7591 client metadata: `redirect_uris` (required), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types`, `application_type` (`web` or `native`), `logo_uri`, and `client_uri`. It refuses `jwks` and `jwks_uri`, and it never stores a requested `scope`. The 201 response returns `client_id`, `client_id_issued_at`, the accepted metadata (including `scope` when the server set a scope ceiling through `approve_registration`; the requested scope is never stored), and, for secret-holding methods, `client_secret` with `client_secret_expires_at` of 0. A client that never completes a code exchange expires after 24 hours by default.
 
 A registration whose `grant_types` lacks `authorization_code` is refused with `invalid_client_metadata`, and so is one whose `grant_types` includes `client_credentials`: machine clients are pre-registered only.
+
+### Registration approval
+
+The `approve_registration` hook may not change `client_id`, `redirect_uris`, `grant_types`, `created_at`, `claimed`, or `disabled`, whether it returns a new record or mutates the one it received. The server revalidates the final record. A changed protected field, an invalid record, or an invalid `scope` (it must be a non-empty string of valid scope tokens, each one in `scopes` when `scopes` is configured) logs the hook name and field names, returns `server_error` with status 500, and stores nothing. Registration never grants `client_credentials`, because `grant_types` is protected.
+
+On the client metadata document path `token_endpoint_auth_method` is an extra protected field beside the ones above: a hook that changes it returns `server_error` with status 500. A refusal on that path answers as a refused document does, not with the hook's code; see [Client metadata documents](#client-metadata-documents). Access tokens already issued to a document client keep verifying until they expire (1 hour by default) after the hook starts refusing it; delete that client's grants from `GrantStore` for an immediate cutoff.
+
+If the hook sets a secret `token_endpoint_auth_method` on a client that asked for `none`, the response carries a `client_secret`; this breaks clients that cannot keep a secret, so do it only for clients you know can.
 
 ## Error codes
 
@@ -130,9 +149,11 @@ Errors from JSON endpoints use the body `{"error": "<code>", "error_description"
 | `insufficient_scope` | 403, route guard only | A route guard found the token lacking a required scope |
 | `server_error` | 500 | An unexpected failure, a failing hook, or a hook raising a code not allowed for it; the cause is logged server-side |
 
-A hook may refuse only with the codes the guide's [Hooks table](guide.md#hooks) allows it. JSON responses and the `/authorize` error page carry the hook's status and headers; redirect refusals carry only `error`, `state`, and `iss`.
-
 The `invalid_token` and `insufficient_scope` rows do not use the JSON body above. The route guard (`require_token`) answers with a JSON body `{"detail": "<fixed text>"}` and one `WWW-Authenticate` challenge (RFC 6750): `Bearer realm="<resource>"` for a missing credential; with `error="invalid_token", error_description="<fixed text>"` added for a rejected token (401); with `error="insufficient_scope", error_description="<fixed text>", scope="<required scopes>"` added for a missing scope (403). When `protected_resource_metadata` is on, each challenge ends with `resource_metadata="<metadata URL>"`.
+
+### Hook refusals
+
+A hook may refuse only with the codes the guide's [Hooks table](guide.md#hooks) allows it. On JSON responses (the token, registration, and consent endpoints, and `rate_limit` on JSON endpoints) an allowed error reaches the client with its code, status, headers, and the fixed description for that code. On the `/authorize` error page it carries its status and headers too. `Cache-Control` and the CSP stay fixed, and `Content-*`, `Set-Cookie`, and `Location` headers are dropped. The exception is an `approve_registration` refusal of a client metadata document client: it answers as a refused document does, never with the hook's code, status, or headers; see [Client metadata documents](#client-metadata-documents). Redirect refusals carry only `error`, `state`, and `iss`, and drop status and headers: a `normalize_scope` refusal at `/authorize` is a 302 to the client, and an `on_grant` refusal returns the decision's `redirect_url` and issues no code. Any other `OAuthError`, and any other exception, produces `server_error` with status 500; the hook name and code or exception are logged server-side only.
 
 ## Metadata fields
 

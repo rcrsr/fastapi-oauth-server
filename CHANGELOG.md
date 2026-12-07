@@ -9,8 +9,13 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ## [Unreleased]
 
+### Added
+
+- **Example app:** `examples/consent_page.py` shows sign-in and consent for the authorization code flow. ([#12](https://github.com/rcrsr/fastapi-oauth-server/issues/12))
+
 ### Changed
 
+- **Docs:** protocol edge cases moved from the guide to `docs/protocol.md`. ([#16](https://github.com/rcrsr/fastapi-oauth-server/issues/16))
 - **BREAKING** **Hooks:** `approve_registration` now also runs for client metadata document clients, on every resolution of the client. A refusal there answers `invalid_client` (on the consent details and decision routes, `invalid_request` with status 404), and changing `token_endpoint_auth_method` there is `server_error`. Migration: a hook meant only for dynamic registration returns True when `client_id` is an HTTPS URL. ([#9](https://github.com/rcrsr/fastapi-oauth-server/pull/9))
 - **BREAKING** **Configuration:** `consent_url` and `current_user` are optional and go together, so a server that only issues `client_credentials` tokens needs neither. Construction now raises `ValueError` for `consent_url` without `current_user`, for `current_user` without `consent_url`, and for `dynamic_registration`, `client_metadata`, or `on_grant` without both. With the flow off, the authorize and consent routes are not mounted, the metadata omits `authorization_endpoint` and related fields, `response_types_supported` is `[]`, `grant_types_supported` lists `client_credentials` only once a `client_credentials` client is registered, so it is `[]` on a fresh server, and the token endpoint answers `authorization_code` and `refresh_token` with 400 `unsupported_grant_type`. Migration: code reading `oauth.settings.consent_url`, `current_user`, `authorize_url`, `consent_details_base_url`, or `decision_url` reads them from `oauth.settings.authorization_code_flow`, which is `None` when the flow is off; a `client_credentials`-only server drops both arguments, and `dynamic_registration` then defaults to off; an explicit `True` still raises. ([#11](https://github.com/rcrsr/fastapi-oauth-server/issues/11), [#17](https://github.com/rcrsr/fastapi-oauth-server/pull/17))
 - **BREAKING** **Configuration:** construction raises `ValueError` when `approve_registration` is set with `dynamic_registration=False` and no `client_metadata`, because the hook would never run. Migration: remove `approve_registration`, or turn on `dynamic_registration` or `client_metadata`. ([#17](https://github.com/rcrsr/fastapi-oauth-server/pull/17))
