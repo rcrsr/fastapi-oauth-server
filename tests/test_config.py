@@ -27,8 +27,14 @@ from fastapi_oauth_server.config import (
 )
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
 from fastapi_oauth_server.models import AuthorizationCode, serialize_record
-from fastapi_oauth_server.redis_store import RedisEphemeralStore
-from fastapi_oauth_server.stores import InMemoryClientStore, InMemoryEphemeralStore, InMemoryGrantStore, code_key
+from fastapi_oauth_server.redis_store import RedisBoundStore, RedisClientStore, RedisEphemeralStore, RedisGrantStore
+from fastapi_oauth_server.stores import (
+    ClientStore,
+    InMemoryClientStore,
+    InMemoryEphemeralStore,
+    InMemoryGrantStore,
+    code_key,
+)
 from tests.conftest import ServerKwargs
 
 SECRET = "s" * 32
@@ -320,6 +326,28 @@ def test_validate_config_rejects_invalid_lifetimes(lifetimes: LifetimeConfig) ->
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "client_store",
+    [
+        InMemoryClientStore(unclaimed_lifetime=timedelta(hours=2)),
+        RedisClientStore(FakeAsyncRedis(), unclaimed_lifetime=timedelta(hours=2)),
+    ],
+)
+def test_validate_config_rejects_client_store_unclaimed_lifetime_differing_from_lifetimes(
+    client_store: ClientStore,
+) -> None:
+    _assert_rejected("unclaimed_lifetime", client_store=client_store)
+
+
+@pytest.mark.unit
+def test_validate_config_accepts_client_store_unclaimed_lifetime_equal_to_lifetimes() -> None:
+    lifetimes = LifetimeConfig(unclaimed_client=timedelta(hours=2))
+    client_store = RedisClientStore(FakeAsyncRedis(), unclaimed_lifetime=timedelta(hours=2))
+
+    assert _build(client_store=client_store, lifetimes=lifetimes).client_store is client_store
+
+
+@pytest.mark.unit
 def test_validate_config_accepts_absolute_refresh_equal_to_sliding() -> None:
     lifetimes = LifetimeConfig(refresh_token_absolute=timedelta(days=30))
 
@@ -506,32 +534,61 @@ def test_validate_config_accepts_missing_cimd_extra_with_fetch(monkeypatch: pyte
 
 
 @pytest.mark.unit
-def test_validate_config_raises_missing_redis_extra(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "redis", None)
+def test_validate_config_accepts_redis_store_with_client_instance() -> None:
+    store = RedisEphemeralStore(FakeAsyncRedis())
 
-    exc_info = _assert_rejected("ephemeral_store", ephemeral_store=RedisEphemeralStore("redis://localhost"))
+    assert _build(ephemeral_store=store).ephemeral_store is store
+
+
+_REDIS_STORE_CLASSES = {
+    "client_store": RedisClientStore,
+    "grant_store": RedisGrantStore,
+    "ephemeral_store": RedisEphemeralStore,
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("argument", list(_REDIS_STORE_CLASSES))
+def test_validate_config_names_argument_when_redis_extra_missing(
+    argument: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "redis", None)
+    store = _REDIS_STORE_CLASSES[argument]("redis://localhost")
+
+    exc_info = _assert_rejected(argument, **{argument: store})
 
     assert "fastapi-oauth-server[redis]" in str(exc_info.value)
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_validate_config_binds_redis_ephemeral_store(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("argument", list(_REDIS_STORE_CLASSES))
+async def test_validate_config_binds_url_built_store(argument: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("redis.asyncio.from_url", lambda *_args, **_options: FakeAsyncRedis(decode_responses=True))
-    store = RedisEphemeralStore("redis://localhost:6379/0")
+    store = _REDIS_STORE_CLASSES[argument]("redis://localhost:6379/0")
 
-    settings = _build(ephemeral_store=store)
+    settings = _build(**{argument: store})
 
-    assert settings.ephemeral_store is store
-    await store.set("k", "v", timedelta(seconds=30))
-    assert await store.get("k") == "v"
+    assert getattr(settings, argument) is store
+    assert isinstance(cast(RedisBoundStore, store)._bound(), FakeAsyncRedis)
+    if argument == "client_store":
+        assert await settings.client_store.get_client("absent") is None
+    elif argument == "grant_store":
+        assert await settings.grant_store.get_grant("absent") is None
+    else:
+        await settings.ephemeral_store.set("k", "v", timedelta(seconds=30))
+        assert await settings.ephemeral_store.get("k") == "v"
 
 
 @pytest.mark.unit
-def test_validate_config_accepts_redis_store_with_client_instance() -> None:
-    store = RedisEphemeralStore(FakeAsyncRedis())
+@pytest.mark.parametrize("argument", list(_REDIS_STORE_CLASSES))
+def test_validate_config_names_argument_when_redis_url_invalid(argument: str) -> None:
+    store = _REDIS_STORE_CLASSES[argument]("nonsense")
 
-    assert _build(ephemeral_store=store).ephemeral_store is store
+    exc_info = _assert_rejected(argument, **{argument: store})
+
+    assert "Redis URL is not valid" in str(exc_info.value)
+    assert "nonsense" not in str(exc_info.value)
 
 
 @pytest.mark.unit
@@ -889,13 +946,6 @@ def test_validate_config_accepts_metadata_fetch_object_with_async_call() -> None
     config = ClientMetadataConfig(fetch=Fetcher())
 
     assert _build(client_metadata=config).client_metadata is config
-
-
-@pytest.mark.unit
-def test_validate_config_reports_invalid_redis_url_naming_ephemeral_store() -> None:
-    exc_info = _assert_rejected("ephemeral_store", ephemeral_store=RedisEphemeralStore("nonsense"))
-
-    assert "nonsense" not in str(exc_info.value)
 
 
 @pytest.mark.unit

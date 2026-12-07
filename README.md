@@ -74,7 +74,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 - Serves authorization-server metadata, dynamic client registration, authorize, token, and revocation; see the [guide](docs/guide.md).
 - PKCE `S256`, exact redirect matching, and refresh rotation with reuse detection, always on; see the [guide](docs/guide.md#stores).
 - Pre-registered clients, dynamic registration, and client metadata documents; see the [guide](docs/guide.md#modes-and-registration-paths).
-- App-owned stores for clients, grants, and refresh tokens, with in-memory defaults, and a Redis-backed ephemeral store (`RedisEphemeralStore`); see the [guide](docs/guide.md#stores).
+- App-owned stores for clients, grants, and refresh tokens, with in-memory defaults, and Redis-backed stores (`RedisClientStore`, `RedisGrantStore`, `RedisEphemeralStore`); see the [guide](docs/guide.md#stores).
 - Hooks for scopes, registration approval, grant claims, and rate limiting; see the [guide](docs/guide.md#hooks).
 - Verifies access tokens in process, or in another service with `JwksVerifier` (RS256, no stores or secret); see the [guide](docs/guide.md#verifying-in-a-separate-service).
 - Guards routes with `oauth.require_token(...)`, with scope checks and `WWW-Authenticate` challenges; see the [guide](docs/guide.md#protecting-routes).

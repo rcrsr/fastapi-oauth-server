@@ -26,7 +26,7 @@ PACKAGE_DIR = ROOT / "fastapi_oauth_server"
 ISSUER = "https://auth.example.com"
 REDIRECT = "https://client.example.com/callback"
 SESSION = {"cookie": "session_user=u1"}
-EXPECTED_SYMBOL_COUNT = 28
+EXPECTED_SYMBOL_COUNT = 30
 QUICKSTART_SHA256 = "17994fca3ae9954cacd03db45c6b2c952bd525168753bfbf611ae4286fab8933"
 
 

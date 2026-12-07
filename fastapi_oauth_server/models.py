@@ -5,7 +5,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self, TypedDict, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from fastapi_oauth_server.constants import AuthMethod, GrantType, SubjectType
 
@@ -63,6 +72,8 @@ def is_https_url(value: str) -> bool:
 class ClientRecord(BaseModel):
     """A registered OAuth client. The client store owns secrets; the record holds none."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)  # a corrupt stored record must not echo its fields into logs
+
     client_id: str = Field(min_length=1, max_length=255)
     client_name: str | None = None
     redirect_uris: list[str] = Field(default_factory=list, max_length=10)
@@ -97,6 +108,8 @@ class ClientRecord(BaseModel):
 class GrantRecord(BaseModel):
     """The single grant for a (user, client, resource) tuple."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)  # a corrupt stored record must not echo its fields into logs
+
     grant_id: str
     user_id: str | None = None
     client_id: str
@@ -110,12 +123,21 @@ class GrantRecord(BaseModel):
 class RefreshTokenRecord(BaseModel):
     """One issued refresh token; tokens of one authorization share a family."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)  # a corrupt stored record must not echo its fields into logs
+
     token_hash: str
     grant_id: str
     family_id: str
     expires_at: UtcDatetime
     absolute_expires_at: UtcDatetime | None = None
     used_at: UtcDatetime | None = None
+
+
+def refresh_token_expiry(record: RefreshTokenRecord) -> datetime:
+    """The instant the refresh token stops being usable: the earlier of `expires_at` and any absolute limit."""
+    if record.absolute_expires_at is None:
+        return record.expires_at
+    return min(record.expires_at, record.absolute_expires_at)
 
 
 class AccessTokenClaims(TypedDict):

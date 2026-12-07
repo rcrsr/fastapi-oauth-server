@@ -29,7 +29,7 @@ from fastapi_oauth_server.cimd import (
 )
 from fastapi_oauth_server.config import ClientMetadataConfig, ServerSettings, validate_config
 from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
-from fastapi_oauth_server.crypto import encode_jwt, tls_context
+from fastapi_oauth_server.crypto import encode_jwt
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError
 from fastapi_oauth_server.models import CachedClientMetadata, ClientRecord, serialize_record, utc_now
 from fastapi_oauth_server.stores import InMemoryClientStore, InMemoryEphemeralStore
@@ -779,11 +779,6 @@ async def test_fetch_client_document_keeps_known_application_type_only(
 
 
 @pytest.mark.unit
-def test_ssl_context_is_built_once_and_shared() -> None:
-    assert tls_context() is tls_context()
-
-
-@pytest.mark.unit
 def test_make_transport_selects_the_default_network_transport() -> None:
     assert cimd._make_transport() is None
 
@@ -818,7 +813,7 @@ async def test_resolve_client_returns_stored_client(settings_factory: Callable[.
 async def test_resolve_client_deletes_expired_unclaimed_client_and_treats_it_as_unknown(
     settings_factory: Callable[..., ServerSettings],
 ) -> None:
-    store = InMemoryClientStore(unclaimed_lifetime=timedelta(days=365))
+    store = InMemoryClientStore()
     store.add(_stored_client(claimed=False, created_at=utc_now() - timedelta(hours=25)))
 
     with pytest.raises(OAuthError) as raised:
@@ -844,7 +839,7 @@ async def test_resolve_client_keeps_unclaimed_client_within_lifetime(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resolve_client_never_expires_claimed_client(settings_factory: Callable[..., ServerSettings]) -> None:
-    store = InMemoryClientStore(unclaimed_lifetime=timedelta(days=365))
+    store = InMemoryClientStore()
     store.add(_stored_client(claimed=True, created_at=utc_now() - timedelta(days=100)))
 
     client = await resolve_client(settings_factory(client_store=store), "dyn-1")

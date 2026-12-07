@@ -15,7 +15,7 @@ from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, Gran
 from fastapi_oauth_server.errors import OAuthError
 from fastapi_oauth_server.jwks import JwksVerifier
 from fastapi_oauth_server.models import AccessTokenClaims, ClientRecord, GrantRecord, RefreshTokenRecord
-from fastapi_oauth_server.redis_store import RedisEphemeralStore
+from fastapi_oauth_server.redis_store import RedisClientStore, RedisEphemeralStore, RedisGrantStore
 from fastapi_oauth_server.server import OAuthServer
 from fastapi_oauth_server.stores import (
     ClientStore,
@@ -51,7 +51,9 @@ __all__ = [
     "OAuthServer",
     "OnGrantHook",
     "RateLimitHook",
+    "RedisClientStore",
     "RedisEphemeralStore",
+    "RedisGrantStore",
     "RefreshTokenRecord",
     "SubjectType",
     "__version__",

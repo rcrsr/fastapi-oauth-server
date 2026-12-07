@@ -69,7 +69,12 @@ depends_on = [
 
 [[modules]]
 path = "fastapi_oauth_server.redis_store"
-depends_on = ["fastapi_oauth_server.stores"]
+depends_on = [
+    "fastapi_oauth_server.constants",
+    "fastapi_oauth_server.crypto",
+    "fastapi_oauth_server.models",
+    "fastapi_oauth_server.stores",
+]
 
 [[modules]]
 path = "fastapi_oauth_server.config"

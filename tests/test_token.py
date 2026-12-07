@@ -1254,12 +1254,12 @@ async def test_refresh_with_token_whose_grant_is_gone_fails_and_issues_nothing(
         family_id="fam",
         expires_at=frozen_clock[0] + timedelta(days=1),
     )
-    await grants.add_refresh_token(orphan)
+    grants._refresh_tokens[orphan.token_hash] = orphan  # add_refresh_token refuses a token without its grant
 
     response = await client.post(_TOKEN, data=_refresh_form("orphan-token"))
 
     _assert_error(response, 400, "invalid_grant")
-    assert grants.refresh_records == [orphan]
+    assert grants.refresh_records == []
     assert await grants.get_refresh_token(orphan.token_hash) == orphan
 
 
