@@ -1022,7 +1022,7 @@ def test_validate_scope_list_rejects_invalid_value_naming_scopes(scopes: object)
         ({"current_user": None}, "current_user is required when consent_url is set"),
         ({"consent_url": None}, "consent_url is required when current_user is set"),
         (
-            {"consent_url": None, "current_user": None},
+            {"consent_url": None, "current_user": None, "dynamic_registration": True},
             "dynamic_registration needs consent_url and current_user; "
             "pass dynamic_registration=False for a client_credentials-only server",
         ),
@@ -1054,6 +1054,20 @@ def test_validate_config_accepts_client_credentials_only_configuration() -> None
     settings = _build(consent_url=None, current_user=None, dynamic_registration=False)
 
     assert settings.authorization_code_flow is None
+
+
+@pytest.mark.unit
+def test_validate_config_derives_registration_off_when_flow_omitted() -> None:
+    settings = _build(consent_url=None, current_user=None)
+
+    assert settings.authorization_code_flow is None
+    assert settings.dynamic_registration is False
+    assert settings.register_url is None
+
+
+@pytest.mark.unit
+def test_validate_config_derives_registration_on_when_flow_configured() -> None:
+    assert _build().dynamic_registration is True
 
 
 @pytest.mark.unit

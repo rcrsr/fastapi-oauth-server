@@ -280,7 +280,7 @@ def validate_config(
     client_store: ClientStore | None = None,
     grant_store: GrantStore | None = None,
     ephemeral_store: EphemeralStore | None = None,
-    dynamic_registration: bool = True,
+    dynamic_registration: bool | None = None,
     client_metadata: ClientMetadataConfig | None = None,
     lifetimes: LifetimeConfig | None = None,
     normalize_scope: NormalizeScopeHook | None = None,
@@ -292,7 +292,7 @@ def validate_config(
 ) -> ServerSettings:
     """Validate every server argument and derive the settings the server runs on.
 
-    Checks run in argument order and the first problem is raised. A Redis ephemeral store is
+    Checks run in a fixed order and the first problem is raised. A Redis ephemeral store is
     bound here. The in-memory warning is not logged here; the caller reads
     `used_in_memory_default`.
 
@@ -307,7 +307,8 @@ def validate_config(
         client_store: Client store, in-memory when None.
         grant_store: Grant store, in-memory when None.
         ephemeral_store: Ephemeral store, in-memory when None.
-        dynamic_registration: Whether to serve the registration endpoint.
+        dynamic_registration: Whether to serve the registration endpoint. None resolves to True when
+            `consent_url` is set and False when it is not; True without the flow raises `ValueError`.
         client_metadata: Enables client metadata documents when set.
         lifetimes: Lifetimes, defaults when None.
         normalize_scope: Optional async scope hook.
@@ -335,6 +336,8 @@ def validate_config(
             argument and never includes the signing key.
     """
     lifetime_config = lifetimes if lifetimes is not None else LifetimeConfig()
+    if dynamic_registration is None:
+        dynamic_registration = consent_url is not None
     try:
         issuer_path = urlsplit(issuer).path if isinstance(issuer, str) else ""
     except ValueError:

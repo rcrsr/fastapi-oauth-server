@@ -967,7 +967,7 @@ def test_no_constructor_argument_or_config_field_names_a_mandated_check() -> Non
 def test_only_opt_in_features_are_boolean_constructor_switches() -> None:
     parameters = inspect.signature(OAuthServer.__init__).parameters
 
-    assert [name for name, p in parameters.items() if p.annotation is bool] == [
+    assert [name for name, p in parameters.items() if p.annotation in (bool, bool | None)] == [
         "dynamic_registration",
         "protected_resource_metadata",
     ]

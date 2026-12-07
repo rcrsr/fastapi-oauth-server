@@ -275,12 +275,12 @@ def test_guide_grant_row_states_user_refresh_resource_and_redirects(label: str, 
     [
         (
             "| `dynamic_registration` |",
-            "Needs `consent_url` and `current_user`; pass `False` for a `client_credentials`",
+            "Defaults to on when `consent_url` and `current_user` are set, off when they are not.",
         ),
         ("| `client_metadata` |", "Needs `consent_url` and `current_user`."),
         ("| `on_grant` |", "Needs `consent_url` and `current_user`."),
         ("| `approve_registration` |", "Needs `dynamic_registration` or `client_metadata`."),
-        ("| Client credentials only |", "`dynamic_registration=False`"),
+        ("| Client credentials only |", "Omit `consent_url` and `current_user`"),
     ],
 )
 def test_guide_configuration_row_states_its_dependency(row_start: str, statement: str) -> None:
@@ -289,17 +289,6 @@ def test_guide_configuration_row_states_its_dependency(row_start: str, statement
 
     assert len(rows) == 1
     assert statement in rows[0]
-
-
-@pytest.mark.unit
-def test_readme_server_bullet_states_client_credentials_recipe() -> None:
-    bullets = [
-        line for line in _read("README.md").splitlines() if line.startswith("- Five") and "include_router" in line
-    ]
-
-    assert len(bullets) == 1
-    assert "`dynamic_registration=False`" in bullets[0]
-    assert "required arguments" not in bullets[0]
 
 
 @pytest.mark.unit

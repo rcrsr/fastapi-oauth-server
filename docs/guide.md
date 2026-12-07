@@ -17,7 +17,7 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `client_store` | no | in-memory | A `ClientStore`. |
 | `grant_store` | no | in-memory | A `GrantStore`. |
 | `ephemeral_store` | no | in-memory | An `EphemeralStore`, such as `RedisEphemeralStore`. |
-| `dynamic_registration` | no | `True` | Serve the registration endpoint. Needs `consent_url` and `current_user`; pass `False` for a `client_credentials`-only server. |
+| `dynamic_registration` | no | derived | Serve the registration endpoint. Defaults to on when `consent_url` and `current_user` are set, off when they are not. `True` without them raises `ValueError`. |
 | `client_metadata` | no | `None` | A `ClientMetadataConfig` turns on client metadata documents. Needs `consent_url` and `current_user`. |
 | `lifetimes` | no | `LifetimeConfig()` | Token and client lifetimes. |
 | `normalize_scope` | no | `None` | Async hook that decides scopes. |
@@ -77,7 +77,7 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 | Client metadata documents | Registration | The client identifier is an HTTPS URL that serves a JSON document. | Off by default; pass `client_metadata=ClientMetadataConfig()`. Clients are public, with authentication method `none`. |
 | Authorization code | Grant | A user approves on your consent page, and the client exchanges the code with PKCE. | A user is present, so tokens carry the user as `sub`. Issues a refresh token when the client holds `refresh_token`. The client selects a resource with `resource`. Needs one to ten redirect URIs. |
 | Client credentials | Grant | A confidential client posts `grant_type=client_credentials` to the token endpoint. | No user is present, and `sub` equals the `client_id`. Never issues a refresh token. The client selects a resource with `resource`, or the only configured one. Needs no redirect URI. Pre-registered only; see [Machine clients](#machine-clients). |
-| Client credentials only | Mode | Leave `consent_url` and `current_user` unset and pass `dynamic_registration=False`; leave `client_metadata`, `on_grant`, and `approve_registration` unset. | The authorize and consent endpoints are not mounted, and the metadata omits the authorization-code fields; see [Protocol](protocol.md#metadata-fields). Only the `client_credentials` grant works. |
+| Client credentials only | Mode | Omit `consent_url` and `current_user`; registration turns off with them. Leave `client_metadata`, `on_grant`, and `approve_registration` unset. | The authorize and consent endpoints are not mounted, and the metadata omits the authorization-code fields; see [Protocol](protocol.md#metadata-fields). Only the `client_credentials` grant works. |
 | RS256 signing | Signing | `signing_key` is an RSA key or PEM, and the server serves `{issuer}/oauth/jwks.json`. | Needs the `rs256` extra. Separate services verify against the JWKS and hold no secret. |
 
 For a separate service, prefer an RSA key: the service verifies tokens against `{issuer}/oauth/jwks.json` and holds no secret.

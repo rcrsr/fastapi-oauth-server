@@ -70,7 +70,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 
 ## Features
 
-- Five arguments and one `include_router` line start a working server; a `client_credentials`-only server drops `consent_url` and `current_user` and passes `dynamic_registration=False`; see the [quickstart](docs/quickstart.md).
+- Five required arguments and one `include_router` line start a working server; see the [quickstart](docs/quickstart.md).
 - Serves authorization-server metadata, dynamic client registration, authorize, token, and revocation; see the [guide](docs/guide.md).
 - PKCE `S256`, exact redirect matching, and refresh rotation with reuse detection, always on; see the [guide](docs/guide.md#stores).
 - Pre-registered clients, dynamic registration, and client metadata documents; see the [guide](docs/guide.md#modes-and-registration-paths).

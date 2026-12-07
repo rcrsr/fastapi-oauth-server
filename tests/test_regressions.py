@@ -767,9 +767,8 @@ async def test_trailing_slash_twins_answer_plain_404_without_redirect(
     routes = [route for route in server.router.routes if isinstance(route, APIRoute)]
     served = {route.path for route in routes if route.endpoint.__name__ != "not_found"}
     real = {path.replace("{request_id}", "rid") for path in served}
-    twins = {_slash_twin(path).replace("{request_id}", "rid") for path in served if path != "/"} - real
-    app = FastAPI()
-    assert app.router.redirect_slashes is True
+    own = {path for path in served if path != "/meta/"}
+    twins = {_slash_twin(path).replace("{request_id}", "rid") for path in own if path != "/"} - real
 
     twin_responses = [
         (path, method, await http.request(method, path, headers=_SPOOFED_HEADERS))
@@ -783,6 +782,24 @@ async def test_trailing_slash_twins_answer_plain_404_without_redirect(
     assert [(p, m) for p, m, r in twin_responses if "location" in r.headers] == []
     assert all(r.json() == {"detail": "Not Found"} for _, _, r in twin_responses)
     assert [p for p, r in real_responses.items() if r.status_code == 404 and r.json() == {"detail": "Not Found"}] == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_extra_metadata_path_slash_twin_does_not_shadow_host_route(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    app = FastAPI()
+    app.include_router(OAuthServer(**(server_kwargs | {"extra_metadata_paths": ("/meta/",)})).router)
+
+    @app.post("/meta")
+    async def host_route() -> dict[str, str]:
+        return {"host": "ok"}
+
+    response = await make_client(app).post("/meta")
+
+    assert response.json() == {"host": "ok"}
 
 
 @pytest.mark.unit

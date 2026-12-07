@@ -41,7 +41,6 @@ oauth = OAuthServer(
     signing_key=os.environ["REST_API_SIGNING_KEY"],
     scopes={"read": "Read items", "write": "Change items"},
     client_store=clients,
-    dynamic_registration=False,
     protected_resource_metadata=True,
 )
 

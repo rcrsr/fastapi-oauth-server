@@ -154,7 +154,7 @@ The `invalid_token` and `insufficient_scope` rows do not use the JSON body above
 | `client_id_metadata_document_supported` | `true`; only when client metadata documents are on |
 | `scopes_supported` | The configured scope names; only when `scopes` is non-empty |
 
-With the flow off (no `consent_url` and `current_user`), these fields change: `authorization_endpoint`, `response_modes_supported`, `code_challenge_methods_supported`, and `authorization_response_iss_parameter_supported` are omitted; `response_types_supported` is `[]`; `grant_types_supported` is `["client_credentials"]` when `ClientStore.grant_types_in_use()` includes it, otherwise `[]`.
+With the flow off (no `consent_url` and `current_user`), these fields change: `authorization_endpoint`, `response_modes_supported`, `code_challenge_methods_supported`, and `authorization_response_iss_parameter_supported` are omitted; `response_types_supported` is `[]`; `grant_types_supported` is `["client_credentials"]` when `ClientStore.grant_types_in_use()` includes it, otherwise `[]`, so a fresh flow-off server lists no grant types until a `client_credentials` client is registered.
 
 Every URL derives from the configured issuer, never from request headers.
 

@@ -92,7 +92,7 @@ class OAuthServer:
         client_store: ClientStore | None = None,
         grant_store: GrantStore | None = None,
         ephemeral_store: EphemeralStore | None = None,
-        dynamic_registration: bool = True,
+        dynamic_registration: bool | None = None,
         client_metadata: ClientMetadataConfig | None = None,
         lifetimes: LifetimeConfig | None = None,
         normalize_scope: NormalizeScopeHook | None = None,
@@ -117,7 +117,8 @@ class OAuthServer:
             client_store: Client store; in-memory when None.
             grant_store: Grant store; in-memory when None.
             ephemeral_store: Ephemeral store; in-memory when None.
-            dynamic_registration: Whether to serve the registration endpoint.
+            dynamic_registration: Whether to serve the registration endpoint. None serves it when
+                `consent_url` and `current_user` are set and omits it when they are not; True without them raises.
             client_metadata: Enables client metadata documents when set.
             lifetimes: Token and client lifetimes; defaults when None.
             normalize_scope: Optional async scope hook.
@@ -169,7 +170,7 @@ class OAuthServer:
         self._add_consent_routes()
         self._add_token_routes()
         self._add_jwks_route()
-        self._add_slash_twin_routes()
+        self._add_slash_twin_routes(set(extra_metadata_paths))
 
     @property
     def router(self) -> APIRouter:
@@ -207,14 +208,17 @@ class OAuthServer:
 
         self._router.add_api_route(path, route, methods=list(methods), include_in_schema=False)
 
-    def _add_slash_twin_routes(self) -> None:
-        """Answer each served path's trailing-slash twin with a plain 404 for every method.
+    def _add_slash_twin_routes(self, extra_metadata_paths: set[str]) -> None:
+        """Answer each library endpoint path's trailing-slash twin with a plain 404 for every method.
+
+        Extra metadata paths get no twin, so a host route at their slash twin is never shadowed.
 
         Registered after the real routes so they win, and so the app's own redirect_slashes
         never builds a redirect from the request's Host header.
         """
         served = {route.path for route in self._router.routes if isinstance(route, APIRoute)}
-        twins = {path[:-1] if path.endswith("/") else f"{path}/" for path in served if path != "/"} - served
+        own = served - extra_metadata_paths
+        twins = {path[:-1] if path.endswith("/") else f"{path}/" for path in own if path != "/"} - served
 
         async def not_found() -> Response:
             raise StarletteHTTPException(status_code=404)
