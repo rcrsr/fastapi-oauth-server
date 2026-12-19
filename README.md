@@ -103,7 +103,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 
 ## Companion package
 
-[fastapi-mcp-router](https://github.com/rcrsr/fastapi-mcp-router) adds an MCP endpoint to a FastAPI app. The two packages connect through plain values: the issuer URL, the resource URL, and a callable that wraps `oauth.verify_access_token`, or `JwksVerifier(...).verify` in another process. `JwksVerifier(...).verify` raises `OAuthError` (503) when it cannot fetch keys, so map that error to a 503. See [Router wiring](docs/guide.md#router-wiring).
+[fastapi-mcp-router](https://github.com/rcrsr/fastapi-mcp-router) adds an MCP endpoint to a FastAPI app. The two packages connect through plain values: the issuer URL, the resource URL, and an `auth_validator(request, api_key, bearer_token)` that returns `await oauth.verify_access_token(bearer_token, resource=...)`, or `await JwksVerifier(...).verify(bearer_token)` in another process. See [Router wiring](docs/guide.md#router-wiring).
 
 ## Licence
 

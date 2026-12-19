@@ -322,7 +322,40 @@ The library guarantees that the `scope` claim of an access token is one space-de
 granted = auth_context["scope"].split()
 ```
 
-The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and a verification callable such as `lambda token: oauth.verify_access_token(token, resource=RESOURCE)`. In another process, pass `verifier.verify` from a `JwksVerifier` instead; it raises `OAuthError` (503) when keys are unavailable, so see [Verifying in a separate service](#verifying-in-a-separate-service).
+The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and an `auth_validator`. The router calls `auth_validator(request, api_key, bearer_token)` and stores a truthy return value at `request.state.auth_context`; a falsy return answers 401. Wrap `verify_access_token` in that signature:
+
+```python
+from fastapi import Request
+from fastapi_mcp_router import MCPRouter
+
+from fastapi_oauth_server import AccessTokenClaims
+
+ISSUER = "https://api.example.com"
+RESOURCE = "https://api.example.com"  # no path; see below
+
+
+async def auth_validator(
+    request: Request, api_key: str | None, bearer_token: str | None
+) -> AccessTokenClaims | None:
+    """Admit a request whose bearer token is valid for RESOURCE; None answers 401."""
+    if bearer_token is None:
+        return None
+    return await oauth.verify_access_token(bearer_token, resource=RESOURCE)
+
+
+mcp = MCPRouter(
+    auth_validator=auth_validator,
+    base_url="https://api.example.com",
+    oauth_resource_metadata={"resource": RESOURCE, "authorization_servers": [ISSUER]},
+)
+app.include_router(mcp, prefix="/mcp")
+```
+
+`base_url` and `oauth_resource_metadata` make the router's 401 challenge carry `resource_metadata`. Serve the metadata document itself from this server with `protected_resource_metadata=True`, and do not also mount the router's `create_prm_router()`; see [Protected Resource Metadata](#protected-resource-metadata).
+
+Keep the resource path-less, as above. `fastapi-mcp-router` 0.8.0 always names the root URL `{base_url}/.well-known/oauth-protected-resource` in its challenge, while this server serves a resource with a path, such as `/mcp`, at the path-inserted URL. A resource with a path leaves the challenge pointing at a URL nothing serves.
+
+In another process, call `await verifier.verify(bearer_token)` from a `JwksVerifier` in the same wrapper. When keys are unavailable it raises `OAuthError` (503). Let it propagate: `fastapi-mcp-router` 0.8.0 answers an exception from `auth_validator` with HTTP 200 and JSON-RPC error `-32603`, which still fails closed. Do not catch it and return `None`, because a 401 sends the client back through authorization while the keys are only briefly unavailable. See [Verifying in a separate service](#verifying-in-a-separate-service).
 
 ### Responses the framework owns
 
