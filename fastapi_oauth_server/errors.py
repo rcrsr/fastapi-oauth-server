@@ -1,13 +1,15 @@
 """OAuth error type with fixed descriptions, a JSON body builder, an HTML error page, and the hook wrapper."""
 
+import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from html import escape
 from types import MappingProxyType
 from typing import ParamSpec, TypeVar
 
 from fastapi import Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import TypeAdapter
 
 from fastapi_oauth_server.constants import ErrorCode
 
@@ -67,10 +69,31 @@ _HOOK_ALLOWED_CODES: Mapping[str, frozenset[ErrorCode]] = MappingProxyType(
     {
         "normalize_scope": frozenset({ErrorCode.INVALID_SCOPE}),
         "approve_registration": frozenset({ErrorCode.INVALID_CLIENT_METADATA, ErrorCode.INVALID_REDIRECT_URI}),
-        "on_grant": frozenset({ErrorCode.ACCESS_DENIED, ErrorCode.INVALID_SCOPE}),
+        "approve_grant": frozenset({ErrorCode.ACCESS_DENIED, ErrorCode.INVALID_SCOPE}),
         "rate_limit": frozenset({ErrorCode.TEMPORARILY_UNAVAILABLE}),
+        "add_token_claims": frozenset(),
     }
 )
+_RESERVED_HOOK_NAMES = frozenset(
+    {
+        "iss",
+        "sub",
+        "aud",
+        "exp",
+        "iat",
+        "nbf",
+        "jti",
+        "scope",
+        "client_id",
+        "grant_id",
+        "sub_type",
+        "access_token",
+        "token_type",
+        "expires_in",
+        "refresh_token",
+    }
+)
+_HOOK_VALUES_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 
 class OAuthError(Exception):
@@ -131,6 +154,18 @@ def error_body(code: ErrorCode) -> dict[str, str]:
     return {"error": code.value, "error_description": ERROR_DESCRIPTIONS[code]}
 
 
+def effective_error(error: OAuthError) -> OAuthError:
+    """Return the error to act on: `error` itself, or `server_error` when its status was altered.
+
+    The constructor guarantees a 4xx or 5xx status, but the attribute is mutable. An out-of-range status
+    is logged (code and status only) and replaced by a fresh 500 `server_error` with no headers.
+    """
+    if 400 <= error.status_code <= 599:
+        return error
+    logger.error("OAuth error %s carried status %s; responding with server_error", error.code.value, error.status_code)
+    return OAuthError(ErrorCode.SERVER_ERROR, 500)
+
+
 def error_response(error: OAuthError) -> JSONResponse:
     """Build the JSON error response for an OAuth error.
 
@@ -140,10 +175,9 @@ def error_response(error: OAuthError) -> JSONResponse:
     Returns:
         A `no-store` JSON response with the error's status and headers.
     """
+    error = effective_error(error)
     headers = _passthrough_headers(error.headers)
     headers["Cache-Control"] = _NO_STORE
-    if not 400 <= error.status_code <= 599:
-        return JSONResponse(error_body(ErrorCode.SERVER_ERROR), status_code=500, headers={"Cache-Control": _NO_STORE})
     return JSONResponse(error_body(error.code), status_code=error.status_code, headers=headers)
 
 
@@ -186,7 +220,7 @@ async def call_hook(name: str, hook: Callable[_P, Awaitable[_T]], *args: _P.args
 
     Args:
         name: The hook's argument name, used in the log record.
-        hook: The hook to call, for example `on_grant`. It is called inside the guarded block, so a
+        hook: The hook to call, for example `approve_grant`. It is called inside the guarded block, so a
             failure at call time is attributed to the hook as well.
         *args: Positional arguments passed to the hook.
         **kwargs: Keyword arguments passed to the hook.
@@ -209,6 +243,117 @@ async def call_hook(name: str, hook: Callable[_P, Awaitable[_T]], *args: _P.args
     except Exception as e:
         logger.exception("Hook %s raised an unexpected exception", name)
         raise OAuthError(ErrorCode.SERVER_ERROR, 500) from e
+
+
+async def notify_hook(name: str, hook: Callable[..., Awaitable[object]] | None, *args: object) -> None:
+    """Run an observer hook after its event; a failure is logged and never changes the response.
+
+    The return value is ignored. Any `Exception`, `OAuthError` included, is logged with its
+    traceback and swallowed. `BaseException` such as cancellation propagates.
+
+    Args:
+        name: The hook's argument name, used in the log record.
+        hook: The observer, or `None` for a no-op.
+        *args: Positional arguments passed to the hook.
+    """
+    if hook is None:
+        return
+    try:
+        await hook(*args)
+    except Exception:
+        logger.exception("Hook %s raised", name)
+
+
+async def render_error_page(
+    hook: Callable[[ErrorCode, int], Awaitable[Response]] | None, error: OAuthError
+) -> Response:
+    """Render an error page through the `error_page` hook, falling back to the built-in page.
+
+    The hook receives only the code and status. A hook that raises or returns a non-`Response` is
+    logged and replaced by the built-in page. A returned response is forced to `Cache-Control:
+    no-store` and gains each of the error's pass-through headers (such as `Retry-After`) that it did
+    not set itself.
+
+    Args:
+        hook: The `error_page` hook, or `None` for the built-in page.
+        error: The error to render.
+
+    Returns:
+        The hook's response, or the built-in page.
+    """
+    error = effective_error(error)
+    if hook is None:
+        return error_page(error.code, error.status_code, headers=error.headers)
+    try:
+        response = await hook(error.code, error.status_code)
+    except Exception:
+        logger.exception("Hook error_page raised; using the built-in page")
+        return error_page(error.code, error.status_code, headers=error.headers)
+    if not isinstance(response, Response):
+        logger.error("Hook error_page returned something other than a Response; using the built-in page")
+        return error_page(error.code, error.status_code, headers=error.headers)
+    response.headers["Cache-Control"] = _NO_STORE
+    for name, value in _passthrough_headers(error.headers).items():
+        if name not in response.headers:
+            response.headers[name] = value
+    return response
+
+
+def _has_string_keys(value: object) -> bool:
+    """Report whether every mapping nested in `value` has only string keys."""
+    if isinstance(value, Mapping):
+        return all(isinstance(key, str) and _has_string_keys(item) for key, item in value.items())
+    if isinstance(value, list | tuple):
+        return all(_has_string_keys(item) for item in value)
+    return True
+
+
+def _checked_hook_values(name: str, result: Mapping[str, object] | None, taken: Collection[str]) -> dict[str, object]:
+    """Validate a decider hook's mapping: string keys outside reserved and taken names, JSON values.
+
+    Nested tuples are normalized to JSON arrays. Values the record serializer cannot write, such as
+    extremely deep nesting, are refused here rather than failing after the request is consumed.
+    """
+    if result is None:
+        return {}
+    try:
+        if not isinstance(result, Mapping):
+            raise TypeError(f"{name} result must be a mapping")
+        refused = (_RESERVED_HOOK_NAMES | set(taken)).intersection(result)
+        if refused:
+            logger.error("Hook %s returned reserved names: %s", name, ", ".join(sorted(map(str, refused))))
+            raise OAuthError(ErrorCode.SERVER_ERROR, 500)
+        if not _has_string_keys(result):
+            raise TypeError(f"{name} keys must be strings")
+        values: dict[str, object] = json.loads(json.dumps(dict(result), allow_nan=False))
+        _HOOK_VALUES_ADAPTER.dump_json(values)
+    except (TypeError, ValueError, RecursionError):
+        logger.error("Hook %s returned a value that is not a JSON object", name)
+        raise OAuthError(ErrorCode.SERVER_ERROR, 500) from None
+    return values
+
+
+async def call_claims_hook(
+    name: str, hook: Callable[..., Awaitable[Mapping[str, object] | None]], *args: object, taken: Collection[str] = ()
+) -> dict[str, object]:
+    """Call a hook that returns a mapping of extra values, through `call_hook`, and validate it.
+
+    Args:
+        name: The hook's argument name, used in the log record.
+        hook: The hook to call, for example `approve_grant` or `add_token_claims`.
+        *args: Positional arguments passed to the hook.
+        taken: Names the hook may not return, in addition to the reserved names.
+
+    Returns:
+        The hook's values as a JSON-normalized dict; empty when it returns `None`.
+
+    Raises:
+        OAuthError: the hook's own error when its code is allowed for `name`; `server_error` (500)
+            when it raises anything else or returns a non-mapping, a reserved or taken name, a
+            non-string key, or a value that is not JSON.
+    """
+    result = await call_hook(name, hook, *args)
+    return _checked_hook_values(name, result, taken)
 
 
 def require_json_content_type(request: Request, code: ErrorCode) -> None:

@@ -16,9 +16,8 @@ ambiguous, so it is a stage-1 failure. Every other repeated parameter is a stage
 `invalid_request`, reported after the target is trusted.
 """
 
-import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from types import MappingProxyType
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -32,18 +31,18 @@ from pydantic import (
     StrictBool,
     StrictStr,
     StringConstraints,
-    TypeAdapter,
     ValidationError,
 )
 
 from fastapi_oauth_server import cimd, models
 from fastapi_oauth_server.config import ServerSettings
-from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, ErrorCode, GrantType
+from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import generate_id, generate_token, is_valid_code_challenge
 from fastapi_oauth_server.errors import (
     OAuthError,
-    call_hook,
+    call_claims_hook,
     call_scope_hook,
+    notify_hook,
     read_bounded_body,
     require_json_content_type,
 )
@@ -62,33 +61,12 @@ logger = logging.getLogger(__name__)
 
 _MAX_WARNED_SCOPES = 1000
 _MAX_STATE_LENGTH = 4096
-_RESERVED_HOOK_NAMES = frozenset(
-    {
-        "iss",
-        "sub",
-        "aud",
-        "exp",
-        "iat",
-        "nbf",
-        "jti",
-        "scope",
-        "client_id",
-        "grant_id",
-        "sub_type",
-        "access_token",
-        "token_type",
-        "expires_in",
-        "refresh_token",
-    }
-)
 _STAGE_TWO_PARAMS = ("response_type", "code_challenge", "code_challenge_method", "scope", "resource", "state")
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 
 _ContextKey = Annotated[StrictStr, StringConstraints(min_length=1, max_length=64)]
 _ContextValue = Annotated[StrictStr, StringConstraints(max_length=1024)]
 _ContextMap = Annotated[dict[_ContextKey, _ContextValue], Field(max_length=16)]
-
-_HOOK_VALUES_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
 
 _warned_scopes: set[str] = set()
 
@@ -224,13 +202,13 @@ def build_consent_decision_handler(settings: ServerSettings) -> Callable[[Reques
 
     The body is validated, the request is loaded and the approved scopes are checked before the
     pending request is consumed, so a malformed decision does not burn it. After consumption the
-    request is gone whatever happens next: a failing `on_grant` hook ends the request and the
+    request is gone whatever happens next: a failing `approve_grant` hook ends the request and the
     client must start again.
 
     The approved scopes must be a subset of the requested ones, otherwise the decision is refused as
     `invalid_request`; an empty subset is allowed and issues a code with no scopes.
 
-    The optional `context` member is validated with the rest of the body and handed to `on_grant`
+    The optional `context` member is validated with the rest of the body and handed to `approve_grant`
     as a read-only mapping; it is untrusted, never logged, and never stored. A denied decision
     validates it and ignores it.
 
@@ -258,22 +236,22 @@ def build_consent_decision_handler(settings: ServerSettings) -> Callable[[Reques
         if not body.approved:
             return _refusal_response(settings, pending, target, ErrorCode.ACCESS_DENIED)
         hook_values: dict[str, object] = {}
-        if settings.on_grant is not None:
+        if settings.approve_grant is not None:
             try:
-                result = await call_hook(
-                    "on_grant",
-                    settings.on_grant,
+                hook_values = await call_claims_hook(
+                    "approve_grant",
+                    settings.approve_grant,
                     user_id,
-                    client,
+                    client.model_copy(deep=True),
                     approved_scopes,
                     pending.resource,
-                    context=MappingProxyType(dict(body.context)),
+                    MappingProxyType(dict(body.context)),
                 )
             except OAuthError as e:
                 if e.code == ErrorCode.SERVER_ERROR:
                     raise
+                await notify_hook("on_error", settings.on_error, e.code, 200, Endpoint.CONSENT)
                 return _refusal_response(settings, pending, target, e.code)
-            hook_values = _checked_hook_values(result)
         code = generate_token()
         record = AuthorizationCode(
             client_id=client.client_id,
@@ -347,40 +325,6 @@ async def _consume_pending(settings: ServerSettings, request_id: str) -> None:
     _live(parse_record(PendingAuthorization, await store.get_and_delete(pending_key(request_id))))
 
 
-def _checked_hook_values(result: Mapping[str, object] | None) -> dict[str, object]:
-    """Validate the `on_grant` result: string keys outside the reserved names, JSON values.
-
-    Nested tuples are normalized to JSON arrays. Values that the record serializer cannot write,
-    such as extremely deep nesting, are refused here rather than failing after the request is consumed.
-    """
-    if result is None:
-        return {}
-    try:
-        if not isinstance(result, Mapping):
-            raise TypeError("on_grant result must be a mapping")
-        reserved = _RESERVED_HOOK_NAMES.intersection(result)
-        if reserved:
-            logger.error("Hook on_grant returned reserved names: %s", ", ".join(sorted(reserved)))
-            raise OAuthError(ErrorCode.SERVER_ERROR, 500)
-        if not _has_string_keys(result):
-            raise TypeError("on_grant keys must be strings")
-        values: dict[str, object] = json.loads(json.dumps(dict(result), allow_nan=False))
-        _HOOK_VALUES_ADAPTER.dump_json(values)
-    except (TypeError, ValueError, RecursionError):
-        logger.error("Hook on_grant returned a value that is not a JSON object")
-        raise OAuthError(ErrorCode.SERVER_ERROR, 500) from None
-    return values
-
-
-def _has_string_keys(value: object) -> bool:
-    """Report whether every mapping nested in `value` has only string keys."""
-    if isinstance(value, Mapping):
-        return all(isinstance(key, str) and _has_string_keys(item) for key, item in value.items())
-    if isinstance(value, list | tuple):
-        return all(_has_string_keys(item) for item in value)
-    return True
-
-
 def _redirect_url_response(url: str) -> Response:
     return JSONResponse({"redirect_url": url}, headers=_NO_STORE_HEADERS)
 
@@ -411,6 +355,7 @@ def build_authorize_handler(settings: ServerSettings, *, consent_url: str) -> Ca
         except _RedirectableError as e:
             values = params.get("state", [])
             state = values[0] if len(values) == 1 and len(values[0]) <= _MAX_STATE_LENGTH else None
+            await notify_hook("on_error", settings.on_error, e.code, 302, Endpoint.AUTHORIZE)
             return _error_redirect(settings.issuer, target, e.code, state)
         request_id = generate_id()
         await settings.ephemeral_store.set(pending_key(request_id), serialize_record(pending), EPHEMERAL_LIFETIME)
@@ -504,7 +449,7 @@ async def _select_scopes(settings: ServerSettings, requested: list[str] | None, 
     ceiling = set(models.split_scope(client.scope)) if client.scope is not None else None
     if hook is not None and (requested is None or unknown):
         try:
-            hook_scopes = await call_scope_hook("normalize_scope", hook, requested, client)
+            hook_scopes = await call_scope_hook("normalize_scope", hook, requested, client.model_copy(deep=True))
         except OAuthError as e:
             if e.code == ErrorCode.SERVER_ERROR:
                 raise

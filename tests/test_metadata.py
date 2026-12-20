@@ -1,5 +1,6 @@
 """Unit tests for the authorization server metadata document and its path list."""
 
+import inspect
 import json
 import logging
 from collections.abc import Callable
@@ -321,10 +322,18 @@ async def test_get_metadata_returns_500_and_logs_hook_name_when_rate_limit_raise
 async def test_get_metadata_returns_500_and_logs_hook_name_when_rate_limit_raises_on_call(
     make_app: _AppFactory, make_client: _ClientFactory, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async def wrong_signature() -> bool:
-        return True
+    class _MisdeclaredHook:
+        __signature__ = inspect.Signature(
+            [
+                inspect.Parameter("request", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+                inspect.Parameter("endpoint", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            ]
+        )
 
-    client = make_client(make_app(rate_limit=cast(RateLimitHook, wrong_signature)))
+        async def __call__(self) -> bool:
+            return True
+
+    client = make_client(make_app(rate_limit=cast(RateLimitHook, _MisdeclaredHook())))
 
     with caplog.at_level(logging.ERROR):
         response = await client.get("/.well-known/oauth-authorization-server")
@@ -332,7 +341,9 @@ async def test_get_metadata_returns_500_and_logs_hook_name_when_rate_limit_raise
     assert response.status_code == 500
     assert response.json()["error"] == "server_error"
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert any("Hook rate_limit" in r.getMessage() and r.exc_info is not None for r in errors)
+    hook_errors = [r for r in errors if "Hook rate_limit" in r.getMessage() and r.exc_info is not None]
+    assert hook_errors
+    assert all(isinstance(r.exc_info, tuple) and isinstance(r.exc_info[1], TypeError) for r in hook_errors)
 
 
 @pytest.mark.integration

@@ -25,9 +25,9 @@ from fastapi_oauth_server import (
     cimd,
 )
 from fastapi_oauth_server.config import ClientMetadataConfig, MetadataResponse
-from fastapi_oauth_server.constants import ErrorCode
+from fastapi_oauth_server.constants import Endpoint, ErrorCode
 from fastapi_oauth_server.crypto import hash_token
-from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError
+from fastapi_oauth_server.errors import _RESERVED_HOOK_NAMES, ERROR_DESCRIPTIONS, OAuthError
 from fastapi_oauth_server.models import AuthorizationCode, PendingAuthorization, parse_record
 from fastapi_oauth_server.redis_store import RedisEphemeralStore
 from fastapi_oauth_server.stores import MIN_EPHEMERAL_TTL, EphemeralStore, binding_key, code_key, pending_key
@@ -1142,7 +1142,15 @@ def _nested(depth: int) -> dict[str, object]:
 
 
 class _GrantHook:
-    def __init__(self, result: object = None, *, fail: bool = False, raises: OAuthError | None = None) -> None:
+    def __init__(
+        self,
+        result: object = None,
+        *,
+        fail: bool = False,
+        raises: OAuthError | None = None,
+        mutate_client_id: str | None = None,
+    ) -> None:
+        self.mutate_client_id = mutate_client_id
         self.result = result
         self.fail = fail
         self.raises = raises
@@ -1150,10 +1158,12 @@ class _GrantHook:
         self.contexts: list[Mapping[str, str]] = []
 
     async def __call__(
-        self, user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
+        self, user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, context: Mapping[str, str], /
     ) -> dict[str, object] | None:
         self.calls.append((user_id, client.client_id, list(scopes), resource))
         self.contexts.append(context)
+        if self.mutate_client_id is not None:
+            client.client_id = self.mutate_client_id
         if self.raises is not None:
             raise self.raises
         if self.fail:
@@ -1173,7 +1183,7 @@ def granting_fixture(
             client_store=clients,
             ephemeral_store=ephemeral,
             scopes={"read": "Read", "write": "Write"},
-            on_grant=hook,
+            approve_grant=hook,
         )
         return make_client(app)
 
@@ -1591,7 +1601,7 @@ async def test_decision_refuses_request_of_disabled_client_as_unknown(
 
 
 _HOOK_VIOLATIONS = [
-    *(pytest.param({name: "x"}, False, id=f"reserved_{name}") for name in sorted(authorize._RESERVED_HOOK_NAMES)),
+    *(pytest.param({name: "x"}, False, id=f"reserved_{name}") for name in sorted(_RESERVED_HOOK_NAMES)),
     pytest.param({"ok": object()}, False, id="non_json"),
     pytest.param({"ok": float("nan")}, False, id="nan"),
     pytest.param({1: "x"}, False, id="int_key"),
@@ -1623,7 +1633,7 @@ async def test_decision_hook_violation_gives_server_error_logs_hook_name_and_iss
     assert response.status_code == 500
     assert response.json()["error"] == "server_error"
     assert "secret text" not in response.text
-    assert any("on_grant" in record.getMessage() for record in caplog.records)
+    assert any("approve_grant" in record.getMessage() for record in caplog.records)
     assert _issued_codes(ephemeral) == []
 
 
@@ -1664,7 +1674,7 @@ async def test_decision_grant_hook_raising_disallowed_code_returns_server_error_
 
     assert response.status_code == 500
     assert response.json()["error"] == "server_error"
-    assert any("on_grant" in r.getMessage() and "invalid_grant" in r.getMessage() for r in caplog.records)
+    assert any("approve_grant" in r.getMessage() and "invalid_grant" in r.getMessage() for r in caplog.records)
     assert _issued_codes(ephemeral) == []
 
 
@@ -1757,7 +1767,7 @@ def flow_fixture(
             "current_user": identity,
         }
         if hook is not None:
-            kwargs["on_grant"] = hook
+            kwargs["approve_grant"] = hook
         server = OAuthServer(**kwargs)
         app = FastAPI()
         app.include_router(server.router)
@@ -2328,7 +2338,7 @@ async def test_decision_deeply_nested_hook_value_logs_no_serialization_traceback
     assert response.status_code == 500
     assert response.json()["error"] == "server_error"
     messages = [r.getMessage() for r in caplog.records]
-    assert messages == ["Hook on_grant returned a value that is not a JSON object"]
+    assert messages == ["Hook approve_grant returned a value that is not a JSON object"]
     assert all(r.exc_info is None for r in caplog.records)
 
 
@@ -2603,7 +2613,7 @@ async def test_decision_null_context_is_refused_as_invalid_request(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_decision_denial_with_valid_context_does_not_call_on_grant(
+async def test_decision_denial_with_valid_context_does_not_call_approve_grant(
     granting: Callable[[_GrantHook], httpx2.AsyncClient],
 ) -> None:
     hook = _GrantHook()
@@ -2670,3 +2680,93 @@ async def test_register_route_absent_when_flow_omitted(
     response = await make_client(app).post("/oauth/register", json={})
 
     assert response.status_code == 404
+
+
+class _ErrorRecorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[ErrorCode, int, Endpoint]] = []
+
+    async def __call__(self, code: ErrorCode, status_code: int, endpoint: Endpoint, /) -> None:
+        self.calls.append((code, status_code, endpoint))
+
+
+@pytest.fixture(name="recorder")
+def recorder_fixture() -> _ErrorRecorder:
+    return _ErrorRecorder()
+
+
+@pytest.fixture(name="observed")
+def observed_fixture(
+    clients: InMemoryClientStore,
+    ephemeral: _TrackingEphemeralStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    recorder: _ErrorRecorder,
+) -> Callable[[_GrantHook | None], httpx2.AsyncClient]:
+    def make(hook: _GrantHook | None = None) -> httpx2.AsyncClient:
+        kwargs: dict[str, object] = {"on_error": recorder}
+        if hook is not None:
+            kwargs["approve_grant"] = hook
+        app = make_app(
+            client_store=clients,
+            ephemeral_store=ephemeral,
+            scopes={"read": "Read", "write": "Write"},
+            **kwargs,
+        )
+        return make_client(app)
+
+    return make
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_hook_mutating_client_id_does_not_change_code_binding(
+    granting: Callable[[_GrantHook], httpx2.AsyncClient], ephemeral: _TrackingEphemeralStore
+) -> None:
+    http = granting(_GrantHook(mutate_client_id="evil"))
+
+    response = await _decide(http, await _bound_request(http))
+
+    code = _redirect_query(response)["code"][0]
+    stored = parse_record(AuthorizationCode, await ephemeral.get(code_key(code)))
+    assert stored is not None
+    assert stored.client_id == "c1"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_stage_two_redirect_error_fires_on_error(
+    observed: Callable[[_GrantHook | None], httpx2.AsyncClient], recorder: _ErrorRecorder
+) -> None:
+    http = observed(None)
+
+    response = await http.get(_AUTHORIZE, params=_query(scope="bogus"))
+
+    assert response.status_code == 302
+    assert recorder.calls == [(ErrorCode.INVALID_SCOPE, 302, Endpoint.AUTHORIZE)]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_grant_refusal_fires_on_error(
+    observed: Callable[[_GrantHook | None], httpx2.AsyncClient], recorder: _ErrorRecorder
+) -> None:
+    http = observed(_GrantHook(raises=OAuthError(ErrorCode.ACCESS_DENIED)))
+
+    response = await _decide(http, await _bound_request(http))
+
+    assert response.status_code == 200
+    assert recorder.calls == [(ErrorCode.ACCESS_DENIED, 200, Endpoint.CONSENT)]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_decision_user_denial_does_not_fire_on_error(
+    observed: Callable[[_GrantHook | None], httpx2.AsyncClient], recorder: _ErrorRecorder
+) -> None:
+    http = observed(_GrantHook())
+
+    response = await _decide(http, await _bound_request(http), approved=False)
+
+    assert _redirect_query(response)["error"] == ["access_denied"]
+    assert recorder.calls == []

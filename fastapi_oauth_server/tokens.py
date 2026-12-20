@@ -28,7 +28,13 @@ from fastapi_oauth_server.crypto import (
     hash_token,
     verify_pkce_s256,
 )
-from fastapi_oauth_server.errors import OAuthError, call_scope_hook, read_bounded_body
+from fastapi_oauth_server.errors import (
+    OAuthError,
+    call_claims_hook,
+    call_scope_hook,
+    notify_hook,
+    read_bounded_body,
+)
 from fastapi_oauth_server.models import (
     EPHEMERAL_LIFETIME,
     MAX_ACCESS_TOKEN_BYTES,
@@ -124,18 +130,19 @@ class TokenEndpoint:
         if not token:
             raise OAuthError(ErrorCode.INVALID_REQUEST)
         client = await self._authenticate(request.headers.get("authorization"), form)
-        lookups = [self._refresh_grant_id, self._access_grant_id]
+        lookups = [self._refresh_grant, self._access_grant]
         if form.get("token_type_hint") == "access_token":
             lookups.reverse()
         for lookup in lookups:
-            grant_id = await lookup(token, client)
-            if grant_id is not None:
-                await self._settings.grant_store.delete_grant(grant_id)
+            grant = await lookup(token, client)
+            if grant is not None:
+                await self._settings.grant_store.delete_grant(grant.grant_id)
+                await notify_hook("on_revoke", self._settings.on_revoke, grant.model_copy(deep=True))
                 break
         return Response(status_code=200, headers=_TOKEN_HEADERS)
 
-    async def _refresh_grant_id(self, token: str, client: ClientRecord) -> str | None:
-        """Return the grant id of a live refresh token issued to the client, or None.
+    async def _refresh_grant(self, token: str, client: ClientRecord) -> GrantRecord | None:
+        """Return the grant of a live refresh token issued to the client, or None.
 
         A refresh token that was already rotated still counts: revoking it ends the grant, the same
         outcome as presenting it at the token endpoint. Unknown, expired, and other-client tokens
@@ -151,14 +158,14 @@ class TokenEndpoint:
         grant = await grants.get_grant(record.grant_id)
         if grant is None or grant.client_id != client.client_id:
             return None
-        return grant.grant_id
+        return grant
 
-    async def _access_grant_id(self, token: str, client: ClientRecord) -> str | None:
-        """Return the grant id of a live access token issued to the client, or None."""
+    async def _access_grant(self, token: str, client: ClientRecord) -> GrantRecord | None:
+        """Return the grant of a live access token issued to the client, or None."""
         claims = await decode_access_token(self._settings, token, None)
         if claims is None or claims["client_id"] != client.client_id:
             return None
-        return claims["grant_id"]
+        return await self._settings.grant_store.get_grant(claims["grant_id"])
 
     async def _authenticate(self, authorization: str | None, form: Mapping[str, str]) -> ClientRecord:
         """Authenticate the client; every failure is a 401, with a Basic challenge after Basic."""
@@ -212,7 +219,8 @@ class TokenEndpoint:
             held = grant.scopes if grant is not None else []
             widened = _widened_scopes(list(settings.scopes or {}), held, scopes)
             grant = await grants.upsert_grant(None, client.client_id, resource, widened, {})
-        response = await self._issue_tokens(grant, scopes, generate_id(), None, issue_refresh=False)
+        added = await self._added_claims(grant, scopes, GrantType.CLIENT_CREDENTIALS)
+        response = await self._issue_tokens(grant, scopes, added, generate_id(), None, issue_refresh=False)
         if await grants.get_grant(grant.grant_id) is None:
             raise OAuthError(ErrorCode.INVALID_GRANT)
         return response
@@ -237,7 +245,9 @@ class TokenEndpoint:
             raise OAuthError(ErrorCode.INVALID_SCOPE)
         hook = self._settings.normalize_scope
         if hook is not None:
-            scopes = list(dict.fromkeys(await call_scope_hook("normalize_scope", hook, scopes, client)))
+            scopes = list(
+                dict.fromkeys(await call_scope_hook("normalize_scope", hook, scopes, client.model_copy(deep=True)))
+            )
             if not ceiling.issuperset(scopes):
                 raise OAuthError(ErrorCode.INVALID_SCOPE)
         return scopes
@@ -261,9 +271,11 @@ class TokenEndpoint:
             )
         absolute = settings.lifetimes.refresh_token_absolute
         absolute_expires_at = models.utc_now() + absolute if absolute is not None else None
+        added = await self._added_claims(grant, record.scopes, GrantType.AUTHORIZATION_CODE)
         response = await self._issue_tokens(
             grant,
             record.scopes,
+            added,
             generate_id(),
             absolute_expires_at,
             issue_refresh=GrantType.REFRESH_TOKEN in client.grant_types,
@@ -299,6 +311,20 @@ class TokenEndpoint:
         grant = await grants.get_grant(grant_id)
         if grant is not None and grant.client_id == client.client_id:
             await grants.delete_grant(grant_id)
+            await self._notify_replay(grant, GrantType.AUTHORIZATION_CODE)
+
+    async def _notify_replay(self, grant: GrantRecord, grant_type: GrantType) -> None:
+        """Tell the `on_replay` observer that a replay ended the grant; call after the grant is deleted."""
+        await notify_hook("on_replay", self._settings.on_replay, grant.model_copy(deep=True), grant_type)
+
+    async def _added_claims(self, grant: GrantRecord, scopes: list[str], grant_type: GrantType) -> dict[str, object]:
+        """Run `add_token_claims` for one issuance; names the grant's own claims already use are refused."""
+        hook = self._settings.add_token_claims
+        if hook is None:
+            return {}
+        return await call_claims_hook(
+            "add_token_claims", hook, grant.model_copy(deep=True), list(scopes), grant_type, taken=grant.extra_claims
+        )
 
     def _check_bindings(self, form: Mapping[str, str], record: AuthorizationCode) -> None:
         """Check redirect URI, resource, PKCE verifier, and scope against what the code was issued for."""
@@ -333,15 +359,19 @@ class TokenEndpoint:
             raise OAuthError(ErrorCode.INVALID_GRANT)
         if record.used_at is not None:
             await grants.delete_grant(grant.grant_id)
+            await self._notify_replay(grant, GrantType.REFRESH_TOKEN)
             raise OAuthError(ErrorCode.INVALID_GRANT)
         now = models.utc_now()
         if refresh_token_expiry(record) <= now:
             raise OAuthError(ErrorCode.INVALID_GRANT)
         scopes = self._refresh_scopes(form, grant)
+        # Before the token is marked used, so a failing hook leaves the refresh token valid.
+        added = await self._added_claims(grant, scopes, GrantType.REFRESH_TOKEN)
         if not await grants.mark_refresh_token_used(token_hash, now):
             await grants.delete_grant(grant.grant_id)
+            await self._notify_replay(grant, GrantType.REFRESH_TOKEN)
             raise OAuthError(ErrorCode.INVALID_GRANT)
-        return await self._issue_tokens(grant, scopes, record.family_id, record.absolute_expires_at)
+        return await self._issue_tokens(grant, scopes, added, record.family_id, record.absolute_expires_at)
 
     def _refresh_scopes(self, form: Mapping[str, str], grant: GrantRecord) -> list[str]:
         """Return the scopes of the new access token, checking the optional scope and resource parameters.
@@ -366,6 +396,7 @@ class TokenEndpoint:
         self,
         grant: GrantRecord,
         scopes: list[str],
+        added: Mapping[str, object],
         family_id: str,
         absolute_expires_at: models.UtcDatetime | None,
         *,
@@ -376,6 +407,7 @@ class TokenEndpoint:
         Args:
             grant: The grant the tokens belong to.
             scopes: Scopes the access token carries.
+            added: Claims the `add_token_claims` hook returned; they go into the access token only.
             family_id: The refresh-token family the new token joins.
             absolute_expires_at: The family's absolute expiry, or None when none is configured.
             issue_refresh: Whether to issue and store a refresh token; False omits `refresh_token`.
@@ -395,6 +427,7 @@ class TokenEndpoint:
         scope = " ".join(scopes)
         claims: dict[str, object] = {
             **grant.extra_claims,
+            **added,
             "iss": settings.issuer,
             "sub": grant.user_id if grant.user_id is not None else grant.client_id,
             "aud": grant.resource,
@@ -409,10 +442,12 @@ class TokenEndpoint:
         access_token = encode_jwt(claims, settings.loaded_key)
         if len(access_token) > MAX_ACCESS_TOKEN_BYTES:
             logger.error(
-                "access token of %s bytes exceeds the %s byte limit; on_grant claims are %s bytes",
+                "access token of %s bytes exceeds the %s byte limit; "
+                "approve_grant claims are %s bytes, add_token_claims claims are %s bytes",
                 len(access_token),
                 MAX_ACCESS_TOKEN_BYTES,
                 len(json.dumps(grant.extra_claims)),
+                len(json.dumps(added)),
             )
             raise OAuthError(ErrorCode.SERVER_ERROR, 500)
         response: dict[str, object] = {

@@ -2,13 +2,19 @@
 
 from fastapi_oauth_server._version import __version__ as __version__
 from fastapi_oauth_server.config import (
+    AddTokenClaimsHook,
+    ApproveGrantHook,
     ApproveRegistrationHook,
     ClientMetadataConfig,
+    ErrorPageHook,
     LifetimeConfig,
     MetadataFetcher,
     MetadataResponse,
     NormalizeScopeHook,
-    OnGrantHook,
+    OnClientRegisteredHook,
+    OnErrorHook,
+    OnReplayHook,
+    OnRevokeHook,
     RateLimitHook,
 )
 from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType, SubjectType
@@ -28,6 +34,8 @@ from fastapi_oauth_server.stores import (
 
 __all__ = [
     "AccessTokenClaims",
+    "AddTokenClaimsHook",
+    "ApproveGrantHook",
     "ApproveRegistrationHook",
     "AuthMethod",
     "ClientMetadataConfig",
@@ -36,6 +44,7 @@ __all__ = [
     "Endpoint",
     "EphemeralStore",
     "ErrorCode",
+    "ErrorPageHook",
     "GrantRecord",
     "GrantStore",
     "GrantType",
@@ -49,7 +58,10 @@ __all__ = [
     "NormalizeScopeHook",
     "OAuthError",
     "OAuthServer",
-    "OnGrantHook",
+    "OnClientRegisteredHook",
+    "OnErrorHook",
+    "OnReplayHook",
+    "OnRevokeHook",
     "RateLimitHook",
     "RedisClientStore",
     "RedisEphemeralStore",

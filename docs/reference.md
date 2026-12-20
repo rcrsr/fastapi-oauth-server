@@ -125,11 +125,11 @@ async def approve_registration(client: ClientRecord) -> ClientRecord | bool:
     return client.model_copy(update={"client_name": client.client_name.strip(), "scope": "read"})
 ```
 
-### `OnGrantHook`
+### `ApproveGrantHook`
 
-Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
+Async hook run at approval: user id, client, approved scopes, resource, and context in, extra claims or None out. A decider hook.
 
-A `Protocol` whose call also takes a keyword-only `context: Mapping[str, str]`, the decision's untrusted `context` member (empty when omitted, never stored). The hook may raise `OAuthError` with `access_denied` or `invalid_scope` to refuse the grant.
+All five arguments are positional. `context` is the decision's untrusted `context` member (empty when omitted, never stored), and the client is a copy. The hook may raise `OAuthError` with `access_denied` or `invalid_scope` to refuse the grant. It needs `consent_url` and `current_user`.
 
 ```python
 from collections.abc import Mapping, Sequence
@@ -137,10 +137,103 @@ from collections.abc import Mapping, Sequence
 from fastapi_oauth_server import ClientRecord
 
 
-async def on_grant(
-    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
+async def approve_grant(
+    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, context: Mapping[str, str]
 ) -> dict[str, object] | None:
     return {"org_id": "org-1", "topic_id": context.get("topic_id")}
+```
+
+### `AddTokenClaimsHook`
+
+Async hook run before each token issuance: grant, scopes, and grant type in, extra claims or None out. A decider hook.
+
+The claims go into the access token only, never the token response, and names the grant already carries as extra claims are refused. The grant is a copy. The hook has no allowed refusal code: any raise is a `server_error`. It may run for an issuance that then issues nothing (a concurrent refresh that loses the race, which also ends the grant, or a token over 8 KiB), so keep it side-effect free.
+
+```python
+from collections.abc import Sequence
+
+from fastapi_oauth_server import GrantRecord, GrantType
+
+
+async def add_token_claims(
+    grant: GrantRecord, scopes: Sequence[str], grant_type: GrantType
+) -> dict[str, object] | None:
+    return {"plan": await load_plan(grant.client_id)}
+```
+
+### `ErrorPageHook`
+
+Async hook rendering the page shown for an authorization error that cannot redirect: error code and
+HTTP status in, a `Response` out. A renderer hook.
+
+The hook receives no request, so nothing request-derived is reflected. When it raises or returns a non-`Response`, the built-in page is served. The built-in page keeps `Cache-Control: no-store` and `Content-Security-Policy: default-src 'none'`. A hook page gets `no-store` plus the passthrough headers it did not set, keeps the hook's own status, and gets no CSP from the server (the host sets one). It needs `consent_url` and `current_user`.
+
+```python
+from fastapi import Response
+
+from fastapi_oauth_server import ErrorCode
+
+
+async def error_page(code: ErrorCode, status_code: int) -> Response:
+    return Response(f"<h1>Sign-in failed ({code.value})</h1>", status_code=status_code, media_type="text/html")
+```
+
+### `OnErrorHook`
+
+Async observer run once for every error turned into a response: code, the error's status, and endpoint in.
+
+It runs after the error is decided and cannot change the response; its exceptions are logged. The status is the error's own status, which is 302 for a redirect error at `/authorize` and 200 for an `approve_grant` refusal returned in the decision's `redirect_url`; an `error_page` hook may send the user a different status. It does not run for a user denial.
+
+```python
+from fastapi_oauth_server import Endpoint, ErrorCode
+
+
+async def on_error(code: ErrorCode, status_code: int, endpoint: Endpoint) -> None:
+    metrics.increment("oauth_errors", tags={"code": code.value, "endpoint": endpoint.value})
+```
+
+### `OnReplayHook`
+
+Async observer run when a used refresh token or a redeemed authorization code is replayed: the
+grant (a copy) and the grant type of the replayed credential in.
+
+It runs after the grant is deleted and cannot change the response; its exceptions are logged. It needs `consent_url` and `current_user`.
+
+```python
+from fastapi_oauth_server import GrantRecord, GrantType
+
+
+async def on_replay(grant: GrantRecord, grant_type: GrantType) -> None:
+    await alerts.notify(f"credential replay for {grant.client_id} ({grant_type.value})")
+```
+
+### `OnClientRegisteredHook`
+
+Async observer run after a dynamic registration is stored: the client (a copy) in.
+
+It cannot change the response; its exceptions are logged. It needs `dynamic_registration`.
+
+```python
+from fastapi_oauth_server import ClientRecord
+
+
+async def on_client_registered(client: ClientRecord) -> None:
+    await audit.record("client_registered", client.client_id)
+```
+
+### `OnRevokeHook`
+
+Async observer run after a revocation deletes a grant: the grant (a copy) in.
+
+It stays silent when the revocation changed nothing. It cannot change the response; its exceptions are
+logged.
+
+```python
+from fastapi_oauth_server import GrantRecord
+
+
+async def on_revoke(grant: GrantRecord) -> None:
+    await audit.record("grant_revoked", grant.grant_id)
 ```
 
 ### `RateLimitHook`

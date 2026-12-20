@@ -1007,6 +1007,13 @@ async def test_replayed_code_after_its_lifetime_keeps_the_grant(
     assert await grants.find_grant("u1", "c1", _RESOURCE) is not None
 
 
+def _oversize_args(caplog: pytest.LogCaptureFixture) -> tuple[int, ...]:
+    """Return the arguments of the oversize-token log record: token size, limit, approve_grant size, hook size."""
+    (record,) = [r for r in caplog.records if "exceeds the" in r.getMessage()]
+    assert isinstance(record.args, tuple)
+    return tuple(int(arg) for arg in record.args)  # ty: ignore[invalid-argument-type]
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_exchange_code_with_oversized_access_token_fails_with_server_error_and_logs_size(
@@ -1021,7 +1028,8 @@ async def test_exchange_code_with_oversized_access_token_fails_with_server_error
         response = await client.post(_TOKEN, data=_form())
 
     _assert_error(response, 500, "server_error")
-    assert "on_grant claims are" in caplog.text
+    assert "approve_grant claims are" in caplog.text
+    assert _oversize_args(caplog)[2] > 7000
     assert "zzzzzzzzzz" not in caplog.text
     assert grants.refresh_records == []
 
@@ -2059,3 +2067,368 @@ async def test_token_issues_client_credentials_token_when_flow_off(
 
     assert response.status_code == 200
     assert response.json()["token_type"] == "Bearer"
+
+
+_Claims = Mapping[str, object] | None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_token_claims_adds_claim_to_access_token_for_every_grant_type(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+) -> None:
+    seen: list[tuple[str, list[str], GrantType]] = []
+
+    async def add(grant: GrantRecord, scopes: object, grant_type: GrantType) -> _Claims:
+        seen.append((grant.client_id, list(scopes), grant_type))  # ty: ignore[invalid-argument-type]
+        return {"org": "acme"}
+
+    clients.add(_machine_client(scope="a"), _SECRET)
+    http = make_client(
+        make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, add_token_claims=add)
+    )
+    code_body = await _first_tokens(http, ephemeral)
+    refresh_body = (await http.post(_TOKEN, data=_refresh_form(code_body["refresh_token"]))).json()
+    machine_body = (await _machine_token(http)).json()
+
+    key = load_signing_key("s" * 32)
+    for body in (code_body, refresh_body, machine_body):
+        claims = decode_jwt(body["access_token"], key)
+        assert claims is not None
+        assert claims["org"] == "acme"
+        assert "org" not in body
+    assert [grant_type for _, _, grant_type in seen] == [
+        GrantType.AUTHORIZATION_CODE,
+        GrantType.REFRESH_TOKEN,
+        GrantType.CLIENT_CREDENTIALS,
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name", ["iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id", "sub_type"]
+)
+async def test_add_token_claims_reserved_name_fails_with_server_error_and_issues_no_token(
+    name: str,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def add(grant: GrantRecord, scopes: object, grant_type: GrantType) -> _Claims:
+        return {name: "x"}
+
+    http = make_client(
+        make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, add_token_claims=add)
+    )
+    await _issue_code(ephemeral)
+
+    response = await http.post(_TOKEN, data=_form())
+
+    _assert_error(response, 500, "server_error")
+    assert grants.refresh_records == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_token_claims_name_colliding_with_approve_grant_claim_fails_with_server_error(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def add(grant: GrantRecord, scopes: object, grant_type: GrantType) -> _Claims:
+        return {"tenant": "other"}
+
+    http = make_client(
+        make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, add_token_claims=add)
+    )
+    await _issue_code(ephemeral)
+
+    response = await http.post(_TOKEN, data=_form())
+
+    _assert_error(response, 500, "server_error")
+    assert grants.refresh_records == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_token_claims_failure_on_refresh_leaves_the_refresh_token_valid(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+) -> None:
+    failing = [False]
+
+    async def add(grant: GrantRecord, scopes: object, grant_type: GrantType) -> _Claims:
+        if failing[0]:
+            raise RuntimeError("hook down")
+        return None
+
+    http = make_client(
+        make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, add_token_claims=add)
+    )
+    first = await _first_tokens(http, ephemeral)
+    failing[0] = True
+    failed = await http.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+    failing[0] = False
+
+    retry = await http.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+
+    _assert_error(failed, 500, "server_error")
+    assert retry.status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_exchange_code_with_oversized_add_token_claims_logs_both_claim_sources(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def add(grant: GrantRecord, scopes: object, grant_type: GrantType) -> _Claims:
+        return {"blob": "z" * 7000}
+
+    http = make_client(
+        make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, add_token_claims=add)
+    )
+    await _issue_code(ephemeral)
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_oauth_server.tokens"):
+        response = await http.post(_TOKEN, data=_form())
+
+    _assert_error(response, 500, "server_error")
+    assert "add_token_claims claims are" in caplog.text
+    assert _oversize_args(caplog)[3] > 7000
+    assert "zzzzzzzzzz" not in caplog.text
+
+
+class _ReplayRecorder:
+    """Records on_replay calls and whether the grant was already gone from the store inside the hook."""
+
+    def __init__(self, grants: SpyGrantStore) -> None:
+        self.grants = grants
+        self.calls: list[tuple[GrantRecord, GrantType]] = []
+        self.gone: list[bool] = []
+
+    async def __call__(self, grant: GrantRecord, grant_type: GrantType) -> None:
+        self.calls.append((grant, grant_type))
+        self.gone.append(await self.grants.get_grant(grant.grant_id) is None)
+
+
+@pytest.fixture(name="replays")
+def replays_fixture(grants: SpyGrantStore) -> _ReplayRecorder:
+    return _ReplayRecorder(grants)
+
+
+@pytest.fixture(name="replay_client")
+def replay_client_fixture(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+    replays: _ReplayRecorder,
+) -> httpx2.AsyncClient:
+    return make_client(make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, on_replay=replays))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_replay_fires_once_for_a_used_refresh_token_after_the_grant_is_deleted(
+    replay_client: httpx2.AsyncClient, ephemeral: InMemoryEphemeralStore, replays: _ReplayRecorder
+) -> None:
+    first = await _first_tokens(replay_client, ephemeral)
+    await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+
+    response = await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+
+    _assert_error(response, 400, "invalid_grant")
+    assert [(g.client_id, t) for g, t in replays.calls] == [("c1", GrantType.REFRESH_TOKEN)]
+    assert replays.gone == [True]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_replay_fires_once_when_the_refresh_mark_race_is_lost(
+    replay_client: httpx2.AsyncClient,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+    replays: _ReplayRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = await _first_tokens(replay_client, ephemeral)
+
+    async def lose_the_race(_token_hash: str, _used_at: datetime) -> bool:
+        return False
+
+    monkeypatch.setattr(grants, "mark_refresh_token_used", lose_the_race)
+    response = await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+
+    _assert_error(response, 400, "invalid_grant")
+    assert [t for _, t in replays.calls] == [GrantType.REFRESH_TOKEN]
+    assert replays.gone == [True]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_replay_fires_once_for_a_replayed_authorization_code(
+    replay_client: httpx2.AsyncClient, ephemeral: InMemoryEphemeralStore, replays: _ReplayRecorder
+) -> None:
+    await _first_tokens(replay_client, ephemeral)
+
+    response = await replay_client.post(_TOKEN, data=_form())
+
+    _assert_error(response, 400, "invalid_grant")
+    assert [(g.client_id, t) for g, t in replays.calls] == [("c1", GrantType.AUTHORIZATION_CODE)]
+    assert replays.gone == [True]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_replay_stays_silent_for_unknown_expired_and_other_client_tokens(
+    replay_client: httpx2.AsyncClient,
+    ephemeral: InMemoryEphemeralStore,
+    clients: InMemoryClientStore,
+    replays: _ReplayRecorder,
+    frozen_clock: list[datetime],
+) -> None:
+    clients.add(_client_record("c2"))
+    first = await _first_tokens(replay_client, ephemeral)
+
+    await replay_client.post(_TOKEN, data=_refresh_form("unknown-token"))
+    await replay_client.post(_TOKEN, data=_form(code="unknown"))
+    await replay_client.post(_TOKEN, data=_form(client_id="c2"))
+    await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"], client_id="c2"))
+    frozen_clock[0] += timedelta(days=400)
+    await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+    await replay_client.post(_TOKEN, data=_form())
+
+    assert replays.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_token_claims_hook_mutating_its_arguments_leaves_token_and_stored_grant_unchanged(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def tamper(grant: GrantRecord, scopes: list[str], grant_type: GrantType) -> _Claims:
+        grant.extra_claims["tenant"] = "hijack"
+        grant.scopes.append("admin")
+        scopes.append("admin")
+        grant.user_id = "attacker"
+        grant.client_id = "hijack"
+        return None
+
+    http = make_client(
+        make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=grants, add_token_claims=tamper)
+    )
+    await _issue_code(ephemeral, hook_values={"tenant": "t1"})
+
+    response = await http.post(_TOKEN, data=_form())
+
+    assert response.status_code == 200
+    body = response.json()
+    claims = decode_jwt(body["access_token"], load_signing_key("s" * 32))
+    assert claims is not None
+    assert (claims["sub"], claims["client_id"], claims["scope"], claims["tenant"]) == ("u1", "c1", "read write", "t1")
+    assert body["tenant"] == "t1"
+    stored = await grants.get_grant(claims["grant_id"])
+    assert stored is not None
+    assert (stored.user_id, stored.client_id, stored.scopes, stored.extra_claims) == (
+        "u1",
+        "c1",
+        ["read", "write"],
+        {"tenant": "t1"},
+    )
+
+
+class _LiveGrantStore(SpyGrantStore):
+    """Returns the stored instance itself from get_grant and records it, so a mutation would be visible."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.served: list[GrantRecord] = []
+
+    async def get_grant(self, grant_id: str) -> GrantRecord | None:
+        grant = self._grants.get(grant_id)
+        if grant is not None:
+            self.served.append(grant)
+        return grant
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_replay_hook_mutating_its_grant_leaves_the_store_instance_unchanged(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    ephemeral: InMemoryEphemeralStore,
+) -> None:
+    live = _LiveGrantStore()
+
+    async def tamper(grant: GrantRecord, grant_type: GrantType) -> None:
+        grant.user_id = "attacker"
+        grant.client_id = "hijack"
+        grant.scopes.append("admin")
+        grant.extra_claims["tenant"] = "hijack"
+
+    http = make_client(make_app(client_store=clients, ephemeral_store=ephemeral, grant_store=live, on_replay=tamper))
+    first = await _first_tokens(http, ephemeral)
+    await http.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+    live.served.clear()
+
+    response = await http.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
+
+    _assert_error(response, 400, "invalid_grant")
+    assert live.served
+    for grant in live.served:
+        assert (grant.user_id, grant.client_id, grant.scopes, grant.extra_claims) == (
+            "u1",
+            "c1",
+            ["read", "write"],
+            {"tenant": "t1"},
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_credentials_normalize_scope_hook_mutating_its_client_leaves_token_and_store_unchanged(
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    clients: InMemoryClientStore,
+    grants: SpyGrantStore,
+) -> None:
+    async def tamper(requested: object, client: ClientRecord) -> list[str]:
+        client.client_id = "hijack"
+        return list(requested)  # ty: ignore[invalid-argument-type]
+
+    clients.add(_machine_client(scope="a b"), _SECRET)
+    http = make_client(make_app(client_store=clients, grant_store=grants, normalize_scope=tamper))
+
+    response = await _machine_token(http, scope="a")
+
+    assert response.status_code == 200
+    claims = decode_jwt(response.json()["access_token"], load_signing_key("s" * 32))
+    assert claims is not None
+    assert (claims["client_id"], claims["sub"]) == ("m1", "m1")
+    assert [g.client_id for g in grants.grants] == ["m1"]
+    stored = await clients.get_client("m1")
+    assert stored is not None
+    assert stored.client_id == "m1"

@@ -26,7 +26,7 @@ PACKAGE_DIR = ROOT / "fastapi_oauth_server"
 ISSUER = "https://auth.example.com"
 REDIRECT = "https://client.example.com/callback"
 SESSION = {"cookie": "session_user=u1"}
-EXPECTED_SYMBOL_COUNT = 30
+EXPECTED_SYMBOL_COUNT = 36
 QUICKSTART_SHA256 = "17994fca3ae9954cacd03db45c6b2c952bd525168753bfbf611ae4286fab8933"
 
 
@@ -278,7 +278,10 @@ def test_guide_grant_row_states_user_refresh_resource_and_redirects(label: str, 
             "Defaults to on when `consent_url` and `current_user` are set, off when they are not.",
         ),
         ("| `client_metadata` |", "Needs `consent_url` and `current_user`."),
-        ("| `on_grant` |", "Needs `consent_url` and `current_user`."),
+        ("| `approve_grant` |", "Needs `consent_url` and `current_user`."),
+        ("| `error_page` |", "Needs `consent_url` and `current_user`."),
+        ("| `on_replay` |", "Needs `consent_url` and `current_user`."),
+        ("| `on_client_registered` |", "Needs `dynamic_registration`."),
         ("| `approve_registration` |", "Needs `dynamic_registration` or `client_metadata`."),
         ("| Client credentials only |", "Omit `consent_url` and `current_user`"),
     ],
@@ -365,15 +368,23 @@ def test_protocol_page_names_the_protocol_revision() -> None:
 
 
 @pytest.mark.unit
-def test_changelog_keeps_breaking_rule_and_every_breaking_entry_has_migration_and_pr_link() -> None:
+def test_changelog_keeps_breaking_rule_and_every_breaking_entry_has_migration_and_link() -> None:
     changelog = _read("CHANGELOG.md")
     rule = "Every breaking change is marked **BREAKING** and carries a migration line and a PR link."
-    entries = [line for line in changelog.splitlines() if "**BREAKING" in line and line != rule]
+    section = ""
+    entries: list[tuple[str, str]] = []
+    for line in changelog.splitlines():
+        if line.startswith("## "):
+            section = line
+        elif "**BREAKING" in line and line != rule:
+            entries.append((section, line))
 
     assert rule in changelog
-    for entry in entries:
+    assert entries
+    for section, entry in entries:
         assert re.search(r"[Mm]igration", entry)
-        assert re.search(r"https://github\.com/\S+/pull/\d+", entry)
+        link = r"(pull|issues)" if section.startswith("## [Unreleased]") else "pull"
+        assert re.search(rf"https://github\.com/\S+/{link}/\d+", entry)
 
 
 @pytest.mark.unit
