@@ -9,6 +9,8 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
 
 - **Hooks:** `error_page` renders the authorization error page, `add_token_claims` adds claims to every access token, and the observers `on_error`, `on_replay`, `on_client_registered`, and `on_revoke` report events without changing a response. Each hook has an exported `<Name>Hook` alias. `normalize_scope` now receives a copy of the client, so mutations do not persist. ([#27](https://github.com/rcrsr/fastapi-oauth-server/issues/27), [#28](https://github.com/rcrsr/fastapi-oauth-server/pull/28))
