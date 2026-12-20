@@ -11,12 +11,12 @@ import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import SplitResult, urlsplit
 
-from fastapi import Request
+from fastapi import Request, Response
 
-from fastapi_oauth_server.constants import LOOPBACK_HOSTS, Endpoint
+from fastapi_oauth_server.constants import LOOPBACK_HOSTS, Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import (
     HS256,
     HS256_MIN_KEY_BYTES,
@@ -26,7 +26,7 @@ from fastapi_oauth_server.crypto import (
     key_algorithm,
     load_signing_key,
 )
-from fastapi_oauth_server.models import ClientRecord
+from fastapi_oauth_server.models import ClientRecord, GrantRecord
 from fastapi_oauth_server.redis_store import RedisBoundStore
 from fastapi_oauth_server.stores import (
     DEFAULT_UNCLAIMED_LIFETIME,
@@ -50,7 +50,8 @@ _ENDPOINT_PREFIX = "/oauth"
 NormalizeScopeHook = Callable[[Sequence[str] | None, ClientRecord], Awaitable[Sequence[str]]]
 """Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out.
 
-The hook may raise `OAuthError` with `invalid_scope`; see the Hooks table in the guide.
+The hook may raise `OAuthError` with `invalid_scope`; see the Hooks table in the guide. The client is a
+copy, so mutations do not persist.
 """
 
 ApproveRegistrationHook = Callable[[ClientRecord], Awaitable[ClientRecord | bool]]
@@ -76,22 +77,78 @@ table in the guide.
 """
 
 
-class OnGrantHook(Protocol):
-    """Async hook run at approval: user id, client, approved scopes, and resource in, extra claims or None out.
+ApproveGrantHook = Callable[
+    [str, ClientRecord, Sequence[str], str, Mapping[str, str]], Awaitable[Mapping[str, object] | None]
+]
+"""Async hook run at approval: user id, client, approved scopes, resource, and context in, extra claims or None out.
 
-    Keys must be strings at every depth and values must be JSON; tuples are stored as JSON arrays.
+Keys must be strings at every depth and values must be JSON; tuples are stored as JSON arrays.
 
-    `context` is the consent decision's optional string-to-string `context` member, empty when the
-    decision omitted it. It is untrusted input: the host must authorise it before use. It is never
-    stored. The hook may raise `OAuthError` with `access_denied` or `invalid_scope` to refuse the
-    grant (see the guide's Hooks table).
-    """
+`context` is the consent decision's optional string-to-string `context` member, empty when the
+decision omitted it. It is untrusted input: the host must authorise it before use. It is never
+stored. The hook may raise `OAuthError` with `access_denied` or `invalid_scope` to refuse the
+grant (see the guide's Hooks table). It needs `consent_url` and `current_user`.
+"""
 
-    def __call__(
-        self, user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
-    ) -> Awaitable[Mapping[str, object] | None]:
-        """Return the extra claims for this grant, or None for none."""
-        ...
+AddTokenClaimsHook = Callable[[GrantRecord, Sequence[str], GrantType], Awaitable[Mapping[str, object] | None]]
+"""Async hook run before each token issuance: grant, scopes, and grant type in, extra claims or None out.
+
+The claims go into the access token only, never the token response. Names the grant already carries as
+extra claims, and reserved claim names, are refused. The hook receives a copy of the grant; any raise
+is a `server_error`. It may run for an issuance that then issues nothing (a concurrent refresh that
+loses the race, which also ends the grant, or a token over 8 KiB), so keep it side-effect free. A
+failure at the code exchange consumes the code, so the client must restart authorization.
+"""
+
+ErrorPageHook = Callable[[ErrorCode, int], Awaitable[Response]]
+"""Async hook rendering the page shown for an authorization error that cannot redirect: error code and
+HTTP status in, a `Response` out.
+
+The hook receives no request, so nothing request-derived is reflected. When it raises or returns a
+non-`Response`, the built-in page is served. The built-in page keeps `Cache-Control: no-store` and
+`Content-Security-Policy: default-src 'none'`; a hook page gets `no-store` plus the passthrough headers it
+did not set, keeps the hook's own status, and gets no CSP from the server (the host sets one). It needs
+`consent_url` and `current_user`.
+"""
+
+OnErrorHook = Callable[[ErrorCode, int, Endpoint], Awaitable[None]]
+"""Async observer run once for every OAuth error response: code, the error's status, and endpoint in.
+
+It runs after the error is decided and cannot change the response; its exceptions are logged. The status
+is the error's own status, which is 302 for a redirect error at `/authorize` and 200 for an `approve_grant`
+refusal returned in the decision's `redirect_url`; an `error_page` hook may send the user a different status.
+It does not run for a user denial, and it does not report framework-level HTTP or validation errors.
+It fires for errors a client can trigger, so keep it cheap. Observers run inline before the response is
+sent, so return quickly and hand slow work, such as a remote audit sink or other I/O, to a queue or
+background task.
+"""
+
+OnReplayHook = Callable[[GrantRecord, GrantType], Awaitable[None]]
+"""Async observer run when a used refresh token or a redeemed authorization code is replayed: the
+grant (a copy) and the grant type of the replayed credential in.
+
+It runs after the grant is deleted and cannot change the response; its exceptions are logged. It needs
+`consent_url` and `current_user`. Delivery is at-least-once: concurrent requests replaying the same
+credential can each notify. Observers run inline before the response is sent, so return quickly and hand
+slow work, such as a remote audit sink or other I/O, to a queue or background task.
+"""
+
+OnClientRegisteredHook = Callable[[ClientRecord], Awaitable[None]]
+"""Async observer run after a dynamic registration is stored: the client (a copy) in.
+
+It cannot change the response; its exceptions are logged. It needs `dynamic_registration`. Observers run
+inline before the response is sent, so return quickly and hand slow work, such as a remote audit sink or
+other I/O, to a queue or background task. A slow observer delays the response that carries the one-time `client_secret`.
+"""
+
+OnRevokeHook = Callable[[GrantRecord], Awaitable[None]]
+"""Async observer run after a revocation deletes a grant: the grant (a copy) in.
+
+It stays silent for a token that is unknown or does not belong to the client. Delivery is at-least-once:
+concurrent requests revoking the same credential can each notify. It cannot change the response; its
+exceptions are logged. Observers run inline before the response is sent, so return quickly and hand slow
+work, such as a remote audit sink or other I/O, to a queue or background task.
+"""
 
 
 RateLimitHook = Callable[[Request, Endpoint], Awaitable[bool]]
@@ -218,8 +275,14 @@ class ServerSettings:
         approve_registration: Optional hook that runs on dynamic registration and on every resolution of a
             Client ID Metadata Document client; refusing a document client answers invalid_client
             (invalid_request with status 404 on the consent details and decision routes).
-        on_grant: Optional grant hook.
+        approve_grant: Optional grant hook.
         rate_limit: Optional rate-limit hook.
+        error_page: Optional hook rendering the authorization error page.
+        on_error: Optional observer of every error response.
+        add_token_claims: Optional hook adding claims to every access token.
+        on_replay: Optional observer of authorization code and refresh token replays.
+        on_client_registered: Optional observer of dynamic registrations.
+        on_revoke: Optional observer of revocations that delete a grant.
         dynamic_registration: Whether the registration endpoint is served.
         metadata_paths: Standard metadata paths followed by the extra paths.
         resource_metadata_urls: Each resource mapped to its Protected Resource Metadata URL;
@@ -244,8 +307,14 @@ class ServerSettings:
     resources: tuple[str, ...]
     normalize_scope: NormalizeScopeHook | None
     approve_registration: ApproveRegistrationHook | None
-    on_grant: OnGrantHook | None
+    approve_grant: ApproveGrantHook | None
     rate_limit: RateLimitHook | None
+    error_page: ErrorPageHook | None
+    on_error: OnErrorHook | None
+    add_token_claims: AddTokenClaimsHook | None
+    on_replay: OnReplayHook | None
+    on_client_registered: OnClientRegisteredHook | None
+    on_revoke: OnRevokeHook | None
     dynamic_registration: bool
     metadata_paths: tuple[str, ...] = field(default=())
     resource_metadata_urls: Mapping[str, str] = field(default_factory=lambda: _FrozenMapping({}))
@@ -286,8 +355,14 @@ def validate_config(
     lifetimes: LifetimeConfig | None = None,
     normalize_scope: NormalizeScopeHook | None = None,
     approve_registration: ApproveRegistrationHook | None = None,
-    on_grant: OnGrantHook | None = None,
+    approve_grant: ApproveGrantHook | None = None,
     rate_limit: RateLimitHook | None = None,
+    error_page: ErrorPageHook | None = None,
+    on_error: OnErrorHook | None = None,
+    add_token_claims: AddTokenClaimsHook | None = None,
+    on_replay: OnReplayHook | None = None,
+    on_client_registered: OnClientRegisteredHook | None = None,
+    on_revoke: OnRevokeHook | None = None,
     extra_metadata_paths: Sequence[str] = (),
     protected_resource_metadata: bool = False,
 ) -> ServerSettings:
@@ -319,8 +394,15 @@ def validate_config(
             status and headers; token_endpoint_auth_method is protected there too. Tell the paths apart by
             client_id (an HTTPS document URL vs an opaque generated id). Needs dynamic_registration or
             client_metadata.
-        on_grant: Optional async grant hook.
+        approve_grant: Optional async grant hook; needs `consent_url` and `current_user`.
         rate_limit: Optional async rate-limit hook.
+        error_page: Optional async hook rendering the authorization error page; needs `consent_url` and
+            `current_user`.
+        on_error: Optional async observer of every error response.
+        add_token_claims: Optional async hook adding claims to every access token.
+        on_replay: Optional async observer of replays; needs `consent_url` and `current_user`.
+        on_client_registered: Optional async observer of dynamic registrations; needs `dynamic_registration`.
+        on_revoke: Optional async observer of revocations that delete a grant.
         extra_metadata_paths: Additional metadata paths to serve.
         protected_resource_metadata: Derive a Protected Resource Metadata URL for each resource
             and refuse resources that carry a query, share a derived path, or collide with
@@ -332,7 +414,8 @@ def validate_config(
     Raises:
         ValueError: If any argument is invalid or a required extra is missing, if only one of
             `consent_url` and `current_user` is set, if `dynamic_registration`, `client_metadata`, or
-            `on_grant` is used without them, or if `approve_registration` is set while both
+            `approve_grant`, `error_page`, or `on_replay` is used without them, or if `on_client_registered` is
+            set while `dynamic_registration` is False, or if `approve_registration` is set while both
             `dynamic_registration` is False and `client_metadata` is None; the message names the
             argument and never includes the signing key.
     """
@@ -369,7 +452,13 @@ def validate_config(
             lambda: issuer_problem(issuer),
             lambda: _resources_problem(resources),
             lambda: key_problem,
-            lambda: _flow_problem(consent_url, current_user, dynamic_registration, client_metadata, on_grant),
+            lambda: _flow_problem(
+                consent_url,
+                current_user,
+                dynamic_registration,
+                client_metadata,
+                {"approve_grant": approve_grant, "error_page": error_page, "on_replay": on_replay},
+            ),
             lambda: _scopes_problem(scopes),
             lambda: _store_problem("client_store", client_store, ClientStore),
             lambda: _store_problem("grant_store", grant_store, GrantStore),
@@ -380,10 +469,16 @@ def validate_config(
             lambda: _lifetimes_problem(lifetimes),
             lambda: _client_store_lifetime_problem(client_store, lifetime_config),
             lambda: _client_metadata_problem(client_metadata),
-            lambda: _hook_problem("normalize_scope", normalize_scope),
+            lambda: _hook_problem("normalize_scope", normalize_scope, 2),
             lambda: _approve_registration_problem(approve_registration, dynamic_registration, client_metadata),
-            lambda: _on_grant_problem(on_grant),
-            lambda: _hook_problem("rate_limit", rate_limit),
+            lambda: _hook_problem("approve_grant", approve_grant, 5),
+            lambda: _hook_problem("rate_limit", rate_limit, 2),
+            lambda: _hook_problem("error_page", error_page, 2),
+            lambda: _hook_problem("on_error", on_error, 3),
+            lambda: _hook_problem("add_token_claims", add_token_claims, 3),
+            lambda: _hook_problem("on_replay", on_replay, 2),
+            lambda: _on_client_registered_problem(on_client_registered, dynamic_registration),
+            lambda: _hook_problem("on_revoke", on_revoke, 1),
             lambda: _resource_metadata_problem(resources) if protected_resource_metadata else None,
             lambda: _extra_paths_problem(extra_metadata_paths, standard_paths, routes, resource_urls),
         )
@@ -415,8 +510,14 @@ def validate_config(
         resources=tuple(resources),
         normalize_scope=normalize_scope,
         approve_registration=approve_registration,
-        on_grant=on_grant,
+        approve_grant=approve_grant,
         rate_limit=rate_limit,
+        error_page=error_page,
+        on_error=on_error,
+        add_token_claims=add_token_claims,
+        on_replay=on_replay,
+        on_client_registered=on_client_registered,
+        on_revoke=on_revoke,
         dynamic_registration=dynamic_registration,
         metadata_paths=standard_paths + tuple(extra_metadata_paths),
         resource_metadata_urls=_FrozenMapping(resource_urls),
@@ -466,7 +567,7 @@ def _flow_problem(
     current_user: object,
     dynamic_registration: bool,
     client_metadata: object,
-    on_grant: object,
+    flow_hooks: Mapping[str, object],
 ) -> str | None:
     """Return a problem with the authorization code flow arguments, or None; None for both means the flow is off."""
     if consent_url is None and current_user is None:
@@ -477,7 +578,8 @@ def _flow_problem(
             )
         if client_metadata is not None:
             return "client_metadata needs consent_url and current_user"
-        return "on_grant needs consent_url and current_user" if on_grant is not None else None
+        needs_flow = next((name for name, hook in flow_hooks.items() if hook is not None), None)
+        return f"{needs_flow} needs consent_url and current_user" if needs_flow is not None else None
     if current_user is None:
         return "current_user is required when consent_url is set"
     if consent_url is None:
@@ -652,7 +754,7 @@ def _client_metadata_problem(config: ClientMetadataConfig | None) -> str | None:
         (
             lambda: _metadata_type_problem(config),
             lambda: _metadata_range_problem(config),
-            lambda: _hook_problem("client_metadata.fetch", config.fetch),
+            lambda: _hook_problem("client_metadata.fetch", config.fetch, 2),
             lambda: _metadata_fetch_problem(config),
         )
     )
@@ -680,37 +782,38 @@ def _metadata_fetch_problem(config: ClientMetadataConfig) -> str | None:
     return None
 
 
-def _hook_problem(name: str, hook: object) -> str | None:
+def _hook_problem(name: str, hook: object, arity: int) -> str | None:
+    """Return a problem with a hook, or None; a hook with an uninspectable signature skips the arity check."""
     if hook is None:
         return None
-    if inspect.iscoroutinefunction(hook) or (callable(hook) and inspect.iscoroutinefunction(type(hook).__call__)):
-        return None
-    return f"{name} must be an async def callable"
-
-
-def _approve_registration_problem(hook: object, dynamic_registration: bool, client_metadata: object) -> str | None:
-    """Return a problem with `approve_registration`, or None; the hook needs a path that runs it."""
-    problem = _hook_problem("approve_registration", hook)
-    if problem is not None or hook is None:
-        return problem
-    if not dynamic_registration and client_metadata is None:
-        return "approve_registration needs dynamic_registration or client_metadata"
-    return None
-
-
-def _on_grant_problem(hook: object) -> str | None:
-    """Return a problem with `on_grant`, or None; a hook with an uninspectable signature skips that check."""
-    problem = _hook_problem("on_grant", hook)
-    if problem is not None or hook is None or not callable(hook):
-        return problem
+    if not (inspect.iscoroutinefunction(hook) or (callable(hook) and inspect.iscoroutinefunction(type(hook).__call__))):
+        return f"{name} must be an async def callable"
     try:
         signature = inspect.signature(hook)
     except (ValueError, TypeError):
         return None
     try:
-        signature.bind(None, None, None, None, context=None)
+        signature.bind(*([None] * arity))
     except TypeError:
-        return "on_grant must accept a `context` keyword argument"
+        return f"{name} must accept {arity} positional arguments"
+    return None
+
+
+def _on_client_registered_problem(hook: object, dynamic_registration: bool) -> str | None:
+    """Return a problem with `on_client_registered`, or None; the hook needs the registration endpoint."""
+    problem = _hook_problem("on_client_registered", hook, 1)
+    if problem is not None or hook is None:
+        return problem
+    return None if dynamic_registration else "on_client_registered needs dynamic_registration"
+
+
+def _approve_registration_problem(hook: object, dynamic_registration: bool, client_metadata: object) -> str | None:
+    """Return a problem with `approve_registration`, or None; the hook needs a path that runs it."""
+    problem = _hook_problem("approve_registration", hook, 1)
+    if problem is not None or hook is None:
+        return problem
+    if not dynamic_registration and client_metadata is None:
+        return "approve_registration needs dynamic_registration or client_metadata"
     return None
 
 

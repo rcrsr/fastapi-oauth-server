@@ -281,6 +281,23 @@ class _RateLimit:
         return not self.refuse
 
 
+class _HookSpy:
+    """Records the arguments of every call; no-op by default; can be told to raise."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
+        self.fail = False
+
+    async def __call__(self, *args: object) -> None:
+        self.calls.append(args)
+        if self.fail:
+            raise RuntimeError(_INTERNAL_TEXT)
+
+
+_OBSERVERS = ("on_error", "on_replay", "on_revoke", "on_client_registered")
+_HOOK_SPIES = (*_OBSERVERS, "add_token_claims")
+
+
 class _GrantHook:
     """Returns one extra claim and records its arguments."""
 
@@ -288,7 +305,7 @@ class _GrantHook:
         self.calls: list[tuple[str, ClientRecord, list[str], str]] = []
 
     async def __call__(
-        self, user_id: str, client: ClientRecord, scopes: list[str], resource: str, /, *, context: Mapping[str, str]
+        self, user_id: str, client: ClientRecord, scopes: list[str], resource: str, context: Mapping[str, str]
     ) -> dict[str, object] | None:
         self.calls.append((user_id, client, list(scopes), resource))
         return {"tenant": "t1"}
@@ -310,6 +327,7 @@ class _Env:
         grants: SpyGrantStore,
         ephemeral: _SpyEphemeralStore,
         rate_limit: _RateLimit,
+        hooks: dict[str, _HookSpy],
     ) -> None:
         self.server = server
         self.http = http
@@ -318,6 +336,7 @@ class _Env:
         self.grants = grants
         self.ephemeral = ephemeral
         self.rate_limit = rate_limit
+        self.hooks = hooks
 
 
 @pytest.fixture(name="build_env")
@@ -337,6 +356,7 @@ def build_env_fixture(make_client: Callable[[FastAPI], httpx2.AsyncClient]) -> C
         grants = SpyGrantStore()
         ephemeral = _SpyEphemeralStore()
         rate_limit = _RateLimit()
+        hooks = {name: _HookSpy() for name in _HOOK_SPIES}
         arguments: ServerKwargs = {
             "issuer": _ISSUER,
             "resources": [_RESOURCE],
@@ -348,13 +368,18 @@ def build_env_fixture(make_client: Callable[[FastAPI], httpx2.AsyncClient]) -> C
             "grant_store": grants,
             "ephemeral_store": ephemeral,
             "rate_limit": rate_limit,
-            "on_grant": _GrantHook(),
+            "approve_grant": _GrantHook(),
+            "on_error": hooks["on_error"],
+            "on_replay": hooks["on_replay"],
+            "on_revoke": hooks["on_revoke"],
+            "on_client_registered": hooks["on_client_registered"],
+            "add_token_claims": hooks["add_token_claims"],
             **overrides,
         }
         server = OAuthServer(**arguments)
         app = FastAPI()
         app.include_router(server.router)
-        return _Env(server, make_client(app), signing_key, clients, grants, ephemeral, rate_limit)
+        return _Env(server, make_client(app), signing_key, clients, grants, ephemeral, rate_limit, hooks)
 
     return build
 
@@ -481,6 +506,35 @@ async def _run_every_flow(
     return found
 
 
+async def _observer_requests(
+    env: _Env,
+    found: dict[str, str],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> None:
+    """Replay a refresh token, revoke a grant, register a confidential client, then fail a claims hook."""
+    code, verifier = await issue_code(env.http, "c1")
+    tokens = (await exchange_code(env.http, code, verifier)).json()
+    _note_tokens(found, "replay", tokens)
+    refresh = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": "c1"}
+    rotated = (await env.http.post(_TOKEN, data=refresh)).json()
+    _note_tokens(found, "replay-rotated", rotated)
+    assert (await env.http.post(_TOKEN, data=refresh)).status_code == 400
+    code, verifier = await issue_code(env.http, "c1")
+    tokens = (await exchange_code(env.http, code, verifier)).json()
+    _note_tokens(found, "revoked", tokens)
+    revoked = await env.http.post(_REVOKE, data={"token": tokens["refresh_token"], "client_id": "c1"})
+    assert revoked.status_code == 200
+    registered = await _register(
+        env, found, "observer", {"redirect_uris": [_REDIRECT], "token_endpoint_auth_method": "client_secret_post"}
+    )
+    assert registered.status_code == 201
+    found["observer client secret"] = registered.json()["client_secret"]
+    env.hooks["add_token_claims"].fail = True
+    code, verifier = await issue_code(env.http, "c1")
+    assert (await exchange_code(env.http, code, verifier)).status_code == 500
+
+
 # --- Log and store scan ---
 
 
@@ -500,12 +554,18 @@ async def test_log_records_at_debug_never_carry_secrets_or_request_bodies(
     exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    for name in _OBSERVERS:
+        env.hooks[name].fail = True
 
     found = await _run_every_flow(env, issue_code, exchange_code)
+    await _observer_requests(env, found, issue_code, exchange_code)
 
     found["signing key"] = _SIGNING_KEY
     records = [r for r in caplog.records if r.name.startswith("fastapi_oauth_server")]
     assert any(r.levelno == logging.ERROR for r in records)
+    for name in _HOOK_SPIES:
+        assert env.hooks[name].calls, name
+        assert any(f"Hook {name} raised" in r.getMessage() for r in records), name
     text = "\n".join(_rendered(r) for r in records)
     leaked = [name for name, value in found.items() if value in text]
     assert leaked == []
@@ -659,6 +719,73 @@ async def test_hook_failure_on_any_json_endpoint_returns_fixed_server_error_and_
     assert any(_INTERNAL_TEXT in str(r.exc_info[1]) for r in logged if r.exc_info)
 
 
+async def _trigger_claims_failure(
+    env: _Env,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> httpx2.Response:
+    code, verifier = await issue_code(env.http, "c1")
+    return await exchange_code(env.http, code, verifier)
+
+
+async def _trigger_replay_failure(
+    env: _Env,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> httpx2.Response:
+    code, verifier = await issue_code(env.http, "c1")
+    tokens = (await exchange_code(env.http, code, verifier)).json()
+    refresh = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": "c1"}
+    assert (await env.http.post(_TOKEN, data=refresh)).status_code == 200
+    return await env.http.post(_TOKEN, data=refresh)
+
+
+async def _trigger_revoke_failure(
+    env: _Env,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> httpx2.Response:
+    code, verifier = await issue_code(env.http, "c1")
+    tokens = (await exchange_code(env.http, code, verifier)).json()
+    return await env.http.post(_REVOKE, data={"token": tokens["refresh_token"], "client_id": "c1"})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook", "trigger", "status", "body"),
+    [
+        ("add_token_claims", _trigger_claims_failure, 500, error_body(ErrorCode.SERVER_ERROR)),
+        ("on_replay", _trigger_replay_failure, 400, error_body(ErrorCode.INVALID_GRANT)),
+        ("on_revoke", _trigger_revoke_failure, 200, None),
+    ],
+)
+async def test_failing_token_hook_never_leaks_internal_text_and_is_logged(
+    env: _Env,
+    caplog: pytest.LogCaptureFixture,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+    hook: str,
+    trigger: Callable[..., Awaitable[httpx2.Response]],
+    status: int,
+    body: dict[str, str] | None,
+) -> None:
+    env.hooks[hook].fail = True
+
+    response = await trigger(env, issue_code, exchange_code)
+
+    assert response.status_code == status
+    assert response.content == b"" if body is None else response.json() == body
+    assert _INTERNAL_TEXT not in response.text
+    assert env.hooks[hook].calls
+    logged = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.ERROR and r.exc_info and f"Hook {hook} raised" in r.getMessage()
+    ]
+    assert any(_INTERNAL_TEXT in str(r.exc_info[1]) for r in logged if r.exc_info)
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_hook_failure_on_jwks_returns_fixed_server_error_and_logs_it(
@@ -722,11 +849,11 @@ async def test_unserializable_grant_hook_result_returns_fixed_server_error(
 ) -> None:
     class _BadHook:
         async def __call__(
-            self, user_id: str, client: ClientRecord, scopes: list[str], resource: str, /, *, context: Mapping[str, str]
+            self, user_id: str, client: ClientRecord, scopes: list[str], resource: str, context: Mapping[str, str]
         ) -> dict[str, object]:
             return {"value": object()}
 
-    env = build_env(on_grant=_BadHook())
+    env = build_env(approve_grant=_BadHook())
     params = {"response_type": "code", "client_id": "c1", "state": "s", "code_challenge": "a" * 43}
     started = await env.http.get("/oauth/authorize", params={**params, "code_challenge_method": "S256"})
     request_id = parse_qs(urlsplit(started.headers["location"]).query)["request_id"][0]
@@ -874,9 +1001,9 @@ def test_jwt_verify_is_called_only_by_the_access_token_and_jwks_decode_paths() -
     assert _references("_checked_claims") == {("tokens.py", "decode_access_token")}
     assert _references("decode_access_token") == {
         ("server.py", "verify_access_token"),
-        ("tokens.py", "_access_grant_id"),
+        ("tokens.py", "_access_grant"),
     }
-    assert _references("_access_grant_id") == {("tokens.py", "handle_revoke")}
+    assert _references("_access_grant") == {("tokens.py", "handle_revoke")}
 
 
 @pytest.mark.unit
@@ -884,9 +1011,12 @@ def test_no_module_reads_grant_state_to_authenticate_a_bearer_token_outside_the_
     readers = _references("get_grant")
 
     assert {filename for filename, _ in readers} <= {"tokens.py", "stores.py", "redis_store.py"}
+    # _access_grant reads only after decode_access_token authenticated the token, to fetch the record
+    # for delete_grant and the on_revoke copy.
     assert {function for filename, function in readers if filename == "tokens.py"} == {
         "decode_access_token",
-        "_refresh_grant_id",
+        "_refresh_grant",
+        "_access_grant",
         "_client_credentials",
         "_refresh_token",
         "_issue_tokens",
@@ -915,7 +1045,7 @@ async def test_omitted_scope_without_hook_grants_the_configured_default(
     issue_code: Callable[..., Awaitable[tuple[str, str]]],
     exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> None:
-    env = build_env(on_grant=None)
+    env = build_env(approve_grant=None)
     code, verifier = await issue_code(env.http, "c1")
 
     response = await exchange_code(env.http, code, verifier)
@@ -1497,8 +1627,14 @@ def test_constructor_parameters_and_settings_fields_match_the_reviewed_lists() -
         "lifetimes",
         "normalize_scope",
         "approve_registration",
-        "on_grant",
+        "approve_grant",
         "rate_limit",
+        "error_page",
+        "on_error",
+        "add_token_claims",
+        "on_replay",
+        "on_client_registered",
+        "on_revoke",
         "extra_metadata_paths",
         "protected_resource_metadata",
     ]
@@ -1528,8 +1664,14 @@ def test_constructor_parameters_and_settings_fields_match_the_reviewed_lists() -
         "resources",
         "normalize_scope",
         "approve_registration",
-        "on_grant",
+        "approve_grant",
         "rate_limit",
+        "error_page",
+        "on_error",
+        "add_token_claims",
+        "on_replay",
+        "on_client_registered",
+        "on_revoke",
         "dynamic_registration",
         "metadata_paths",
         "resource_metadata_urls",

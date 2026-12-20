@@ -74,6 +74,21 @@ def _valid(**overrides: object) -> ServerKwargs:
     return cast(ServerKwargs, {**arguments, **overrides})
 
 
+_ARITY = {
+    "normalize_scope": 2,
+    "approve_registration": 1,
+    "approve_grant": 5,
+    "rate_limit": 2,
+    "add_token_claims": 3,
+    "error_page": 2,
+    "on_error": 3,
+    "on_replay": 2,
+    "on_client_registered": 1,
+    "on_revoke": 1,
+}
+_ALL_HOOKS = list(_ARITY)
+
+
 def _build(**overrides: object) -> ServerSettings:
     return validate_config(**_valid(**overrides))
 
@@ -376,7 +391,7 @@ def test_validate_config_accepts_tightened_client_metadata() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hook", ["normalize_scope", "approve_registration", "on_grant", "rate_limit"])
+@pytest.mark.parametrize("hook", _ALL_HOOKS)
 def test_validate_config_refuses_sync_hook(hook: str) -> None:
     _assert_rejected(hook, **{hook: _sync_hook})
 
@@ -418,37 +433,65 @@ def test_approve_registration_sync_hook_reports_type_problem_first() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("hook", _ALL_HOOKS)
 @pytest.mark.parametrize("kind", ["function", "object"])
-def test_on_grant_without_context_keyword_is_rejected_at_construction(kind: str) -> None:
-    class _NoContext:
-        async def __call__(self, user_id: str, client: object, scopes: object, resource: str, /) -> None:
+def test_validate_config_refuses_hook_with_wrong_arity(hook: str, kind: str) -> None:
+    class _TooFew:
+        async def __call__(self) -> None:
             return None
 
-    async def no_context(user_id: str, client: object, scopes: object, resource: str, /) -> None:
+    async def too_few() -> None:
         return None
 
-    hook = no_context if kind == "function" else _NoContext()
+    exc_info = _assert_rejected(hook, **{hook: too_few if kind == "function" else _TooFew()})
 
-    exc_info = _assert_rejected("on_grant", on_grant=hook)
-
-    assert "`context` keyword argument" in str(exc_info.value)
+    assert str(exc_info.value) == f"{hook} must accept {_ARITY[hook]} positional arguments"
 
 
 @pytest.mark.unit
-def test_on_grant_accepting_kwargs_is_accepted() -> None:
-    async def with_kwargs(*args: object, **kwargs: object) -> None:
+@pytest.mark.parametrize("hook", _ALL_HOOKS)
+def test_validate_config_refuses_hook_with_too_many_required_arguments(hook: str) -> None:
+    async def too_many(*args: object, extra: object) -> None:
         return None
 
-    assert _build(on_grant=with_kwargs).on_grant is with_kwargs
+    assert str(_assert_rejected(hook, **{hook: too_many}).value) == (
+        f"{hook} must accept {_ARITY[hook]} positional arguments"
+    )
 
 
 @pytest.mark.unit
-def test_validate_config_refuses_object_with_sync_call() -> None:
-    _assert_rejected("on_grant", on_grant=_SyncCallable())
+@pytest.mark.parametrize("hook", _ALL_HOOKS)
+def test_validate_config_accepts_star_args_hook(hook: str) -> None:
+    async def star(*args: object) -> None:
+        return None
+
+    assert getattr(_build(**{hook: star}), hook) is star
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hook", ["normalize_scope", "approve_registration", "on_grant", "rate_limit"])
+@pytest.mark.parametrize("hook", _ALL_HOOKS)
+def test_validate_config_accepts_hook_with_uninspectable_signature(hook: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def raise_value_error(*args: object, **kwargs: object) -> object:
+        raise ValueError("no signature")
+
+    monkeypatch.setattr("fastapi_oauth_server.config.inspect.signature", raise_value_error)
+
+    assert getattr(_build(**{hook: _async_hook}), hook) is _async_hook
+
+
+@pytest.mark.unit
+def test_validate_config_refuses_sync_call_object() -> None:
+    _assert_rejected("approve_grant", approve_grant=_SyncCallable())
+
+
+@pytest.mark.unit
+def test_oauth_server_refuses_removed_on_grant_argument() -> None:
+    with pytest.raises(TypeError, match="on_grant"):
+        OAuthServer(**_valid(), on_grant=_async_hook)  # type: ignore[call-arg]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("hook", _ALL_HOOKS)
 def test_validate_config_accepts_async_function_and_async_call_object(hook: str) -> None:
     async_object = _AsyncCallable()
 
@@ -724,7 +767,7 @@ def _assert_server_rejects(argument: str, **overrides: object) -> pytest.Excepti
         ("extra_metadata_paths", {"extra_metadata_paths": ["/.well-known/openid-configuration"]}),
         ("normalize_scope", {"normalize_scope": _sync_hook}),
         ("approve_registration", {"approve_registration": _sync_hook}),
-        ("on_grant", {"on_grant": _sync_hook}),
+        ("approve_grant", {"approve_grant": _sync_hook}),
         ("rate_limit", {"rate_limit": _SyncCallable()}),
     ],
 )
@@ -1086,8 +1129,20 @@ def test_validate_scope_list_rejects_invalid_value_naming_scopes(scopes: object)
             "client_metadata needs consent_url and current_user",
         ),
         (
-            {"consent_url": None, "current_user": None, "dynamic_registration": False, "on_grant": _async_hook},
-            "on_grant needs consent_url and current_user",
+            {"consent_url": None, "current_user": None, "dynamic_registration": False, "approve_grant": _async_hook},
+            "approve_grant needs consent_url and current_user",
+        ),
+        (
+            {"consent_url": None, "current_user": None, "dynamic_registration": False, "error_page": _async_hook},
+            "error_page needs consent_url and current_user",
+        ),
+        (
+            {"consent_url": None, "current_user": None, "dynamic_registration": False, "on_replay": _async_hook},
+            "on_replay needs consent_url and current_user",
+        ),
+        (
+            {"dynamic_registration": False, "on_client_registered": _async_hook},
+            "on_client_registered needs dynamic_registration",
         ),
     ],
 )

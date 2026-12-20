@@ -75,7 +75,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 - PKCE `S256`, exact redirect matching, and refresh rotation with reuse detection, always on; see the [guide](docs/guide.md#stores).
 - Pre-registered clients, dynamic registration, and client metadata documents; see the [guide](docs/guide.md#modes-and-registration-paths).
 - App-owned stores for clients, grants, and refresh tokens, with in-memory defaults, and Redis-backed stores (`RedisClientStore`, `RedisGrantStore`, `RedisEphemeralStore`); see the [guide](docs/guide.md#stores).
-- Hooks for scopes, registration approval, grant claims, and rate limiting; see the [guide](docs/guide.md#hooks).
+- Hooks to decide, render, and observe: scopes, approval, claims, error pages, and events; see the [guide](docs/guide.md#hooks).
 - Verifies access tokens in process, or in another service with `JwksVerifier` (RS256, no stores or secret); see the [guide](docs/guide.md#verifying-in-a-separate-service).
 - Guards routes with `oauth.require_token(...)`, with scope checks and `WWW-Authenticate` challenges; see the [guide](docs/guide.md#protecting-routes).
 - Machine clients use the `client_credentials` grant, with no user and no redirect URI; see the [guide](docs/guide.md#machine-clients).
@@ -103,7 +103,7 @@ Five arguments and one `include_router` line. Everything else has a default: in-
 
 ## Companion package
 
-[fastapi-mcp-router](https://github.com/rcrsr/fastapi-mcp-router) adds an MCP endpoint to a FastAPI app. The two packages connect through plain values: the issuer URL, the resource URL, and a callable that wraps `oauth.verify_access_token`, or `JwksVerifier(...).verify` in another process. `JwksVerifier(...).verify` raises `OAuthError` (503) when it cannot fetch keys, so map that error to a 503. See [Router wiring](docs/guide.md#router-wiring).
+[fastapi-mcp-router](https://github.com/rcrsr/fastapi-mcp-router) adds an MCP endpoint to a FastAPI app. The two packages connect through plain values: the issuer URL, the resource URL, and an `auth_validator(request, api_key, bearer_token)` that returns `await oauth.verify_access_token(bearer_token, resource=...)`, or `await JwksVerifier(...).verify(bearer_token)` in another process. See [Router wiring](docs/guide.md#router-wiring).
 
 ## Licence
 

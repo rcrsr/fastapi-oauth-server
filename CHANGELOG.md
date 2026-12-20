@@ -9,6 +9,15 @@ Every breaking change is marked **BREAKING** and carries a migration line and a 
 
 ## [Unreleased]
 
+### Added
+
+- **Hooks:** `error_page` renders the authorization error page, `add_token_claims` adds claims to every access token, and the observers `on_error`, `on_replay`, `on_client_registered`, and `on_revoke` report events without changing a response. Each hook has an exported `<Name>Hook` alias. `normalize_scope` now receives a copy of the client, so mutations do not persist. ([#27](https://github.com/rcrsr/fastapi-oauth-server/issues/27), [#28](https://github.com/rcrsr/fastapi-oauth-server/pull/28))
+
+### Changed
+
+- **BREAKING** **Hooks:** `on_grant` is renamed `approve_grant`, `OnGrantHook` is replaced by `ApproveGrantHook`, and `context` is now the fifth positional argument instead of a keyword-only one. Migration: rename the argument and the hook, and change the signature to `async def approve_grant(user_id, client, scopes, resource, context)`. ([#27](https://github.com/rcrsr/fastapi-oauth-server/issues/27), [#28](https://github.com/rcrsr/fastapi-oauth-server/pull/28))
+- **BREAKING** **Hooks:** construction checks every hook's positional arity and raises `ValueError` for a hook that cannot accept its arguments, such as a `rate_limit` that does not take `(request, endpoint)`. Migration: give each hook the positional parameters its `<Name>Hook` alias shows, and give `ClientMetadataConfig.fetch` (`MetadataFetcher`) two positional parameters, `(url, address)`. ([#27](https://github.com/rcrsr/fastapi-oauth-server/issues/27), [#28](https://github.com/rcrsr/fastapi-oauth-server/pull/28))
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

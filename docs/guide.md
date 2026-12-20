@@ -22,8 +22,14 @@ Configure, deploy, and operate the embedded authorization server. For a first ru
 | `lifetimes` | no | `LifetimeConfig()` | Token and client lifetimes. |
 | `normalize_scope` | no | `None` | Async hook that decides scopes. |
 | `approve_registration` | no | `None` | Async hook that accepts or refuses a dynamic registration or a client metadata document client. Needs `dynamic_registration` or `client_metadata`. |
-| `on_grant` | no | `None` | Async hook that adds claims when the user approves. Needs `consent_url` and `current_user`. |
+| `approve_grant` | no | `None` | Async hook that adds claims or refuses when the user approves. Needs `consent_url` and `current_user`. |
 | `rate_limit` | no | `None` | Async hook called first on every endpoint. |
+| `add_token_claims` | no | `None` | Async hook that adds claims to every access token it issues. |
+| `error_page` | no | `None` | Async hook that renders the authorization error page. Needs `consent_url` and `current_user`. |
+| `on_error` | no | `None` | Async observer called once for every OAuth error response. |
+| `on_replay` | no | `None` | Async observer called when a used refresh token or a redeemed code is replayed. Needs `consent_url` and `current_user`. |
+| `on_client_registered` | no | `None` | Async observer called after a dynamic registration is stored. Needs `dynamic_registration`. |
+| `on_revoke` | no | `None` | Async observer called after a revocation deletes a grant. |
 | `extra_metadata_paths` | no | `()` | Further paths that serve the metadata document. |
 | `protected_resource_metadata` | no | `False` | Serve an RFC 9728 Protected Resource Metadata document for each resource and name it in guard challenges; see [Protecting routes](#protecting-routes). |
 
@@ -77,7 +83,7 @@ The required dependencies are `fastapi` and `pydantic`. Everything else sits beh
 | Client metadata documents | Registration | The client identifier is an HTTPS URL that serves a JSON document. | Off by default; pass `client_metadata=ClientMetadataConfig()`. Clients are public, with authentication method `none`. |
 | Authorization code | Grant | A user approves on your consent page, and the client exchanges the code with PKCE. | A user is present, so tokens carry the user as `sub`. Issues a refresh token when the client holds `refresh_token`. The client selects a resource with `resource`. Needs one to ten redirect URIs. |
 | Client credentials | Grant | A confidential client posts `grant_type=client_credentials` to the token endpoint. | No user is present, and `sub` equals the `client_id`. Never issues a refresh token. The client selects a resource with `resource`, or the only configured one. Needs no redirect URI. Pre-registered only; see [Machine clients](#machine-clients). |
-| Client credentials only | Mode | Omit `consent_url` and `current_user`; registration turns off with them. Leave `client_metadata`, `on_grant`, and `approve_registration` unset. | The authorize and consent endpoints are not mounted, and the metadata omits the authorization-code fields; see [Protocol](protocol.md#metadata-fields). Only the `client_credentials` grant works. |
+| Client credentials only | Mode | Omit `consent_url` and `current_user`; registration turns off with them. Leave `client_metadata`, `approve_grant`, `error_page`, `on_replay`, `on_client_registered`, and `approve_registration` unset. | The authorize and consent endpoints are not mounted, and the metadata omits the authorization-code fields; see [Protocol](protocol.md#metadata-fields). Only the `client_credentials` grant works. |
 | RS256 signing | Signing | `signing_key` is an RSA key or PEM, and the server serves `{issuer}/oauth/jwks.json`. | Needs the `rs256` extra. Separate services verify against the JWKS and hold no secret. |
 
 For a separate service, prefer an RSA key: the service verifies tokens against `{issuer}/oauth/jwks.json` and holds no secret.
@@ -212,20 +218,30 @@ Delete the stored secret hash with the row.
 
 ## Hooks
 
-Hooks are `async def` callables. A hook may refuse a request by raising `OAuthError` with a code allowed for that hook:
+Hooks are `async def` callables that take positional arguments. Construction raises `ValueError` for a hook that is not `async def`, that cannot accept its positional arguments, or whose flow is off. `ClientMetadataConfig.fetch` is checked the same way. The name shows the kind:
 
-| Hook | Allowed codes |
-|---|---|
-| `normalize_scope` | `invalid_scope` |
-| `approve_registration` | `invalid_client_metadata`, `invalid_redirect_uri` |
-| `on_grant` | `access_denied`, `invalid_scope` |
-| `rate_limit` | `temporarily_unavailable` |
+- A decider is named for its verb (`normalize_scope`, `approve_registration`, `approve_grant`, `rate_limit`, `add_token_claims`). It returns a value and may refuse by raising `OAuthError` with a code allowed for it.
+- An observer is named `on_<event>` (`on_error`, `on_replay`, `on_client_registered`, `on_revoke`). It runs after the event, returns `None`, and can never change the response. Its exceptions are logged and dropped. It runs inline before the response is sent, so it must return quickly: hand slow work, such as a remote audit sink or other I/O, to a queue or background task.
+- A renderer (`error_page`) returns a `Response`. When it raises or returns anything else, the built-in page is served.
 
-An allowed refusal reaches the client with its code; anything else is `server_error` with status 500, logged server-side. See [Hook refusals](protocol.md#hook-refusals), with the exception noted there.
+| Hook | Kind | Allowed codes |
+|---|---|---|
+| `normalize_scope` | Decider | `invalid_scope` |
+| `approve_registration` | Decider | `invalid_client_metadata`, `invalid_redirect_uri` |
+| `approve_grant` | Decider | `access_denied`, `invalid_scope` |
+| `rate_limit` | Decider | `temporarily_unavailable` |
+| `add_token_claims` | Decider | none |
+| `error_page` | Renderer | none |
+| `on_error` | Observer | none |
+| `on_replay` | Observer | none |
+| `on_client_registered` | Observer | none |
+| `on_revoke` | Observer | none |
+
+Each hook has an exported `<Name>Hook` type alias, such as `ApproveGrantHook`. An allowed refusal reaches the client with its code; anything else is `server_error` with status 500, logged server-side. See [Hook refusals](protocol.md#hook-refusals), with the exception noted there.
 
 ### normalize_scope
 
-`normalize_scope(requested, client)` receives the requested scopes (or `None` when omitted) and the client record, and returns the scopes to request. Claude sends `scope=claudeai`, which the default behavior refuses with `invalid_scope`. Map it to your own scopes:
+`normalize_scope(requested, client)` receives the requested scopes (or `None` when omitted) and the client record, and returns the scopes to request. The client is a copy, so mutations do not persist. Claude sends `scope=claudeai`, which the default behavior refuses with `invalid_scope`. Map it to your own scopes:
 
 ```python
 from collections.abc import Sequence
@@ -269,13 +285,13 @@ async def approve_registration(client: ClientRecord) -> ClientRecord | bool:
     return client.model_copy(update={"client_name": (client.client_name or "").strip() or None, "scope": "read"})
 ```
 
-### on_grant
+### approve_grant
 
-`on_grant(user_id, client, scopes, resource, *, context)` runs when the user approves. `context` is the optional `context` object of the consent decision (string keys and values, empty when omitted); it is untrusted input from the browser, so authorise it before use. The context is never stored. The hook returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`, `sub_type`) and of the token response members are reserved.
+`approve_grant(user_id, client, scopes, resource, context)` runs when the user approves; all five arguments are positional. `client` is a copy. `context` is the optional `context` object of the consent decision (string keys and values, empty when omitted); it is untrusted input from the browser, so authorise it before use. The context is never stored. The hook returns a mapping of extra claims, or `None`. The claims are stored on the grant, so they appear in every access token of that grant, and they also appear in the token response body. Keys must be strings at every depth, values must be JSON (tuples are stored as JSON arrays), the signed access token must stay under 8 KiB (a larger token is never issued: the token endpoint logs the claim size and answers `server_error`, so keep the claims small), and the names of the standard claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope`, `client_id`, `grant_id`, `sub_type`) and of the token response members are reserved.
 
 ```python
-async def on_grant(
-    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, /, *, context: Mapping[str, str]
+async def approve_grant(
+    user_id: str, client: ClientRecord, scopes: Sequence[str], resource: str, context: Mapping[str, str]
 ) -> dict[str, object] | None:
     topic_id = context.get("topic_id")
     if topic_id is not None and not await user_owns_topic(user_id, topic_id):
@@ -286,11 +302,69 @@ async def on_grant(
 
 Claims derived from `context` live on the one grant per (user, client, resource), so the last approval wins for every refresh family of that grant.
 
+### add_token_claims
+
+`add_token_claims(grant, scopes, grant_type)` runs before each issuance of the `authorization_code`, `refresh_token`, and `client_credentials` grants, and may run for one that then issues nothing: a concurrent refresh that loses the race, which also ends the grant, or a token over 8 KiB. Keep it side-effect free. `grant` is a copy, and `grant_type` is a `GrantType`. It returns a mapping of claims, or `None`. Unlike `approve_grant`, the claims are computed fresh on each issuance, go into the access token only, and never appear in the token response or the stored grant, so use it for values that change between refreshes. The same rules apply to keys and values, the 8 KiB bound, and reserved names; a name already in the grant's stored claims is also refused. The hook has no allowed refusal code: any raise, an `OAuthError` included, answers `server_error` with status 500. On a refresh it runs before the presented refresh token is marked used, so a failing hook leaves that token valid. At the code exchange the code is already consumed, so a failure there means the client must restart authorization.
+
+```python
+async def add_token_claims(
+    grant: GrantRecord, scopes: Sequence[str], grant_type: GrantType
+) -> dict[str, object] | None:
+    return {"plan": await load_plan(grant.client_id)}
+```
+
+### error_page
+
+`error_page(code, status_code)` renders the page for an authorization error that cannot redirect (see [Authorization request](protocol.md#authorization-request)), and needs `consent_url` and `current_user`. It receives the `ErrorCode` and the HTTP status only, no request, so nothing request-derived is reflected; do not echo user input into the page. Return a `Response`. The server forces `Cache-Control: no-store` and adds the refusal's passthrough headers, such as `Retry-After`, that the response did not set. The built-in page keeps `Cache-Control: no-store` and `Content-Security-Policy: default-src 'none'`. A hook page gets `no-store` plus the passthrough headers it did not set, keeps the hook's own status, and gets no CSP from the server, so the host sets one. When the hook raises or returns anything else, the built-in page is served and the cause is logged.
+
+```python
+async def error_page(code: ErrorCode, status_code: int) -> Response:
+    return Response(f"<h1>Sign-in failed ({code.value})</h1>", status_code=status_code, media_type="text/html")
+```
+
+### on_error
+
+`on_error(code, status_code, endpoint)` runs once for every OAuth error response, for errors a client can trigger as well as server faults, including a synthesized `server_error` and a `rate_limit` refusal. `status_code` is the error's own status: 302 for a redirect error at `/authorize`, and 200 for an `approve_grant` refusal returned in the decision's `redirect_url`. An `error_page` hook may send the user a different status. `endpoint` is an `Endpoint` member. It does not run for a user denial, for a framework-level HTTP or validation error, or for a route-guard 401 or 403. It runs before `error_page` renders and cannot change the response.
+
+```python
+async def on_error(code: ErrorCode, status_code: int, endpoint: Endpoint) -> None:
+    metrics.increment("oauth_errors", tags={"code": code.value, "endpoint": endpoint.value})
+```
+
+### on_replay
+
+`on_replay(grant, grant_type)` runs after the server deletes a grant because a credential was replayed: a used refresh token (including the loser of a concurrent refresh), or a redeemed authorization code presented again by the same client. `grant` is a copy and `grant_type` names the replayed credential. Needs `consent_url` and `current_user`. The client still gets `invalid_grant`. Delivery is at-least-once: concurrent requests replaying the same credential can each notify.
+
+```python
+async def on_replay(grant: GrantRecord, grant_type: GrantType) -> None:
+    await alerts.notify(f"credential replay for {grant.client_id} ({grant_type.value})")
+```
+
+### on_client_registered
+
+`on_client_registered(client)` runs after a dynamic registration is stored, with a copy of the client. Needs `dynamic_registration`. It does not run for client metadata document clients. A slow observer delays the response that carries the one-time `client_secret`.
+
+```python
+async def on_client_registered(client: ClientRecord) -> None:
+    await audit.record("client_registered", client.client_id)
+```
+
+### on_revoke
+
+`on_revoke(grant)` runs after a revocation deletes a grant, with a copy of the grant. A token that is unknown or does not belong to the client stays silent, as the endpoint answers an empty 200 in every such case. Delivery is at-least-once: concurrent requests revoking the same credential can each notify.
+
+```python
+async def on_revoke(grant: GrantRecord) -> None:
+    await audit.record("grant_revoked", grant.grant_id)
+```
+
+Hooks other than `rate_limit` never receive a token, token hash, client secret, authorization code, or PKCE verifier, and no hook log line contains one. `rate_limit` receives the raw `Request`, including the `Authorization` header, so never log it; `current_user` is a dependency that can read the same request.
+
 ### rate_limit
 
 `rate_limit(request, endpoint)` runs first on every endpoint, before `current_user`. Return True to allow and False to refuse the request with `temporarily_unavailable` and status 429. A result that is not a bool, `None` included, logs an error and returns `server_error` with status 500. `endpoint` is an `Endpoint` member.
 
-To refuse with another status, such as 503, or to send `Retry-After`, raise `OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 503, {"Retry-After": "30"})`. The status and headers reach the client on JSON endpoints and on the `/authorize` error page, whose `Cache-Control` and `Content-Security-Policy` stay fixed.
+To refuse with another status, such as 503, or to send `Retry-After`, raise `OAuthError(ErrorCode.TEMPORARILY_UNAVAILABLE, 503, {"Retry-After": "30"})`. The status and headers reach the client on JSON endpoints and on the `/authorize` error page, whose built-in page keeps `Cache-Control: no-store` and `Content-Security-Policy: default-src 'none'`; a hook page gets `no-store` plus the passthrough headers it did not set, keeps the hook's own status, and gets no CSP from the server (the host sets one).
 
 When client metadata documents are on, each document client id that is not cached costs one outbound fetch on `/authorize`, `/token`, `/revoke`, and the consent details and decision routes (`Endpoint.CONSENT`), and the server bounds fetch concurrency (8 at once per event loop, which is one per uvicorn worker process) but not rate; `rate_limit` remains the rate control. Return False for `Endpoint.AUTHORIZE`, `Endpoint.TOKEN`, `Endpoint.REVOKE`, and `Endpoint.CONSENT` to bound it.
 
@@ -322,7 +396,38 @@ The library guarantees that the `scope` claim of an access token is one space-de
 granted = auth_context["scope"].split()
 ```
 
-The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and a verification callable such as `lambda token: oauth.verify_access_token(token, resource=RESOURCE)`. In another process, pass `verifier.verify` from a `JwksVerifier` instead; it raises `OAuthError` (503) when keys are unavailable, so see [Verifying in a separate service](#verifying-in-a-separate-service).
+The library does not import `fastapi-mcp-router`. Connect them with plain values: the issuer URL, the resource URL, and an `auth_validator`. The router calls `auth_validator(request, api_key, bearer_token)` and stores a truthy return value at `request.state.auth_context`; a falsy return answers 401. Wrap `verify_access_token` in that signature:
+
+```python
+from fastapi import Request
+from fastapi_mcp_router import MCPRouter
+
+from fastapi_oauth_server import AccessTokenClaims
+
+ISSUER = "https://api.example.com"
+RESOURCE = "https://api.example.com"  # no path; see below
+
+
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> AccessTokenClaims | None:
+    """Admit a request whose bearer token is valid for RESOURCE; None answers 401."""
+    if bearer_token is None:
+        return None
+    return await oauth.verify_access_token(bearer_token, resource=RESOURCE)
+
+
+mcp = MCPRouter(
+    auth_validator=auth_validator,
+    base_url="https://api.example.com",
+    oauth_resource_metadata={"resource": RESOURCE, "authorization_servers": [ISSUER]},
+)
+app.include_router(mcp, prefix="/mcp")
+```
+
+`base_url` and `oauth_resource_metadata` make the router's 401 challenge carry `resource_metadata`. Serve the metadata document itself from this server with `protected_resource_metadata=True`, and do not also mount the router's `create_prm_router()`; see [Protected Resource Metadata](#protected-resource-metadata).
+
+`fastapi-mcp-router` 0.9.0 and later name the path-inserted URL, `{base_url}/.well-known/oauth-protected-resource` plus the resource path, in its challenge, which is where this server serves a resource with a path such as `/mcp`. Version 0.8.0 always named the root URL, so with 0.8.0 keep the resource path-less, as above; a resource with a path leaves its challenge pointing at a URL nothing serves.
+
+In another process, call `await verifier.verify(bearer_token)` from a `JwksVerifier` in the same wrapper. When keys are unavailable it raises `OAuthError` (503). Do not swallow it: `fastapi-mcp-router` 0.9.0 and later render an exception from `auth_validator` through FastAPI (an `HTTPException` keeps its status and headers, anything else is a 500), so map `OAuthError` with `raise HTTPException(e.status_code, headers=e.headers) from e`, as the router's guide shows; 0.8.0 answered HTTP 200 with JSON-RPC error `-32603`. Both fail closed. Do not catch it and return `None`, because a 401 sends the client back through authorization while the keys are only briefly unavailable. See [Verifying in a separate service](#verifying-in-a-separate-service).
 
 ### Responses the framework owns
 
@@ -333,7 +438,7 @@ Starlette builds some responses itself, so the package's invariants do not cover
 The authorize endpoint validates the request, stores it as a pending request, and redirects the browser to `consent_url` with `request_id` added. Your page then calls two endpoints with the user's session:
 
 1. `GET {issuer}/oauth/authorize/requests/{request_id}` returns the client name, logo, redirect host, resource, and the requested scopes with their descriptions. The first call binds the request to the signed-in user.
-2. `POST {issuer}/oauth/authorize/decision` with a JSON body `{"request_id": "...", "approved": true, "scopes": ["read"], "context": {"topic_id": "t1"}}` returns `{"redirect_url": "..."}`. Navigate the browser to it. `context` is optional and is passed to `on_grant`.
+2. `POST {issuer}/oauth/authorize/decision` with a JSON body `{"request_id": "...", "approved": true, "scopes": ["read"], "context": {"topic_id": "t1"}}` returns `{"redirect_url": "..."}`. Navigate the browser to it. `context` is optional and is passed to `approve_grant`.
 
 A pending request lives for 10 minutes and one decision consumes it.
 
@@ -356,5 +461,5 @@ CI runs the authorization-server scenarios of the [MCP conformance suite](https:
 1. Map each hand-written endpoint to the library: metadata, registration, authorize, token, and revocation are served by the router; token verification becomes `oauth.verify_access_token`.
 2. Load existing clients into your `ClientStore`, or use `InMemoryClientStore.add` for a fixed set. Mark them `claimed=True`. Clients that hold a secret keep their method (`client_secret_post` or `client_secret_basic`) and store the secret as a hash. A client may present its secret by either method, Basic or request body, whichever it registered.
 3. Do not carry tokens over. The library accepts no legacy token format. Force re-authorization: when a client presents a token that fails verification, the resource server answers 401 and MCP clients restart the authorization flow.
-4. Move per-user claims into an `on_grant` hook so access tokens carry them.
+4. Move per-user claims into an `approve_grant` hook so access tokens carry them.
 5. Remove the old routes, and keep one `include_router(oauth.router)` line.

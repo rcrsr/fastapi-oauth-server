@@ -18,11 +18,17 @@ from fastapi_oauth_server.authorize import (
 )
 from fastapi_oauth_server.bearer import BearerGuard
 from fastapi_oauth_server.config import (
+    AddTokenClaimsHook,
+    ApproveGrantHook,
     ApproveRegistrationHook,
     ClientMetadataConfig,
+    ErrorPageHook,
     LifetimeConfig,
     NormalizeScopeHook,
-    OnGrantHook,
+    OnClientRegisteredHook,
+    OnErrorHook,
+    OnReplayHook,
+    OnRevokeHook,
     RateLimitHook,
     ServerSettings,
     validate_config,
@@ -30,7 +36,14 @@ from fastapi_oauth_server.config import (
 )
 from fastapi_oauth_server.constants import Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import build_jwks
-from fastapi_oauth_server.errors import OAuthError, call_bool_hook, error_page, error_response
+from fastapi_oauth_server.errors import (
+    OAuthError,
+    call_bool_hook,
+    effective_error,
+    error_response,
+    notify_hook,
+    render_error_page,
+)
 from fastapi_oauth_server.metadata import build_metadata, build_resource_metadata
 from fastapi_oauth_server.models import AccessTokenClaims
 from fastapi_oauth_server.registration import build_register_handler
@@ -56,6 +69,9 @@ class _JsonErrorRoute(APIRoute):
     them. Any other exception is logged and becomes a 500 `server_error`.
     """
 
+    # Held in a tuple so a plain function is not bound as a method of the route.
+    on_error_hook: tuple[OnErrorHook | None] = (None,)
+
     def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
         handler = super().get_route_handler()
 
@@ -63,14 +79,19 @@ class _JsonErrorRoute(APIRoute):
             try:
                 return await handler(request)
             except OAuthError as e:
-                return error_response(e)
+                return await self._respond(e)
             except (StarletteHTTPException, RequestValidationError):
                 raise
             except Exception:
                 logger.exception("Unexpected error handling %s", self.path_format)
-                return error_response(OAuthError(ErrorCode.SERVER_ERROR, 500))
+                return await self._respond(OAuthError(ErrorCode.SERVER_ERROR, 500))
 
         return route
+
+    async def _respond(self, error: OAuthError) -> Response:
+        error = effective_error(error)
+        await notify_hook("on_error", self.on_error_hook[0], error.code, error.status_code, Endpoint.CONSENT)
+        return error_response(error)
 
 
 class OAuthServer:
@@ -97,8 +118,14 @@ class OAuthServer:
         lifetimes: LifetimeConfig | None = None,
         normalize_scope: NormalizeScopeHook | None = None,
         approve_registration: ApproveRegistrationHook | None = None,
-        on_grant: OnGrantHook | None = None,
+        approve_grant: ApproveGrantHook | None = None,
         rate_limit: RateLimitHook | None = None,
+        error_page: ErrorPageHook | None = None,
+        on_error: OnErrorHook | None = None,
+        add_token_claims: AddTokenClaimsHook | None = None,
+        on_replay: OnReplayHook | None = None,
+        on_client_registered: OnClientRegisteredHook | None = None,
+        on_revoke: OnRevokeHook | None = None,
         extra_metadata_paths: Sequence[str] = (),
         protected_resource_metadata: bool = False,
     ) -> None:
@@ -128,16 +155,41 @@ class OAuthServer:
                 routes), dropping the hook's status and headers; token_endpoint_auth_method is
                 protected there too. Tell the paths apart by client_id (an HTTPS document URL vs an
                 opaque generated id). Needs dynamic_registration or client_metadata.
-            on_grant: Optional async grant hook.
+            approve_grant: Optional async decider hook run at approval with the user id, client, scopes,
+                resource, and the decision's untrusted `context`; returns extra grant claims or None. It may
+                refuse with `access_denied` or `invalid_scope`. Needs `consent_url` and `current_user`.
             rate_limit: Optional async hook called first on every endpoint.
+            error_page: Optional async renderer taking the error code and HTTP status (no request) and
+                returning the `Response` shown for an authorization error that cannot redirect. A hook that
+                raises or returns a non-`Response` falls back to the built-in page; the response is forced
+                to `Cache-Control: no-store`. Needs `consent_url` and `current_user`.
+            on_error: Optional async observer taking the error code, the error's status, and `Endpoint`, run once
+                per OAuth error response, before `error_page` renders; not run for a user denial or a framework
+                HTTP or validation error. It cannot change the response; its exceptions are logged. An
+                `error_page` hook may send the user a different status. Observers run inline, so they must
+                return quickly; hand slow work to a queue or background task.
+            add_token_claims: Optional async decider taking the grant (a copy), scopes, and grant type on
+                every issuance; returns extra access-token claims or None. Any raise is a `server_error`. It can
+                run for an issuance that then fails, so keep it side-effect free. A failure at the code exchange
+                consumes the code, so the client must restart authorization.
+            on_replay: Optional async observer taking the grant (a copy) and grant type when a used
+                refresh token or redeemed authorization code is replayed. Needs `consent_url` and
+                `current_user`. Delivery is at-least-once, and it runs inline, so it must return quickly.
+            on_client_registered: Optional async observer taking the client (a copy) after a dynamic
+                registration is stored. Needs `dynamic_registration`. It runs inline, so it must return quickly; a
+                slow observer delays the one-time `client_secret` response.
+            on_revoke: Optional async observer taking the grant (a copy) after a revocation deletes it.
+                Delivery is at-least-once, and it runs inline, so it must return quickly.
             extra_metadata_paths: Additional paths that serve the metadata document.
             protected_resource_metadata: Serve RFC 9728 metadata per resource and name it in guard challenges.
 
         Raises:
             ValueError: If an argument is invalid, if `consent_url` and `current_user` are not set
-                together, if `dynamic_registration`, `client_metadata`, or `on_grant` is used without them,
-                or if `approve_registration` is set while both `dynamic_registration` is False and
-                `client_metadata` is None; the message names the argument.
+                together, if `dynamic_registration`, `client_metadata`, `approve_grant`, `error_page`, or
+                `on_replay` is used without them, if `on_client_registered` is set without
+                `dynamic_registration`, if a hook is not an async callable accepting its positional
+                arguments, or if `approve_registration` is set while both `dynamic_registration` is False
+                and `client_metadata` is None; the message names the argument.
         """
         self.settings: ServerSettings = validate_config(
             issuer=issuer,
@@ -154,8 +206,14 @@ class OAuthServer:
             lifetimes=lifetimes,
             normalize_scope=normalize_scope,
             approve_registration=approve_registration,
-            on_grant=on_grant,
+            approve_grant=approve_grant,
             rate_limit=rate_limit,
+            error_page=error_page,
+            on_error=on_error,
+            add_token_claims=add_token_claims,
+            on_replay=on_replay,
+            on_client_registered=on_client_registered,
+            on_revoke=on_revoke,
             extra_metadata_paths=extra_metadata_paths,
             protected_resource_metadata=protected_resource_metadata,
         )
@@ -201,12 +259,20 @@ class OAuthServer:
                 await self._check_rate_limit(request, endpoint)
                 return await handler(request)
             except OAuthError as e:
-                return _render_error(e, error_as_page)
+                return await self._render_error(e, endpoint, error_as_page)
             except Exception:
                 logger.exception("Unexpected error handling the %s endpoint", endpoint.value)
-                return _render_error(OAuthError(ErrorCode.SERVER_ERROR, 500), error_as_page)
+                return await self._render_error(OAuthError(ErrorCode.SERVER_ERROR, 500), endpoint, error_as_page)
 
         self._router.add_api_route(path, route, methods=list(methods), include_in_schema=False)
+
+    async def _render_error(self, error: OAuthError, endpoint: Endpoint, as_page: bool) -> Response:
+        """Notify `on_error`, then render the error as the HTML page or a JSON body."""
+        error = effective_error(error)
+        await notify_hook("on_error", self.settings.on_error, error.code, error.status_code, endpoint)
+        if as_page:
+            return await render_error_page(self.settings.error_page, error)
+        return error_response(error)
 
     def _add_slash_twin_routes(self, extra_metadata_paths: set[str]) -> None:
         """Answer each library endpoint path's trailing-slash twin with a plain 404 for every method.
@@ -378,6 +444,9 @@ class OAuthServer:
         details = build_consent_details_handler(settings)
         decide = build_consent_decision_handler(settings)
 
+        class _ConsentRoute(_JsonErrorRoute):
+            on_error_hook = (settings.on_error,)
+
         async def rate_limit(request: Request) -> None:
             await self._check_rate_limit(request, Endpoint.CONSENT)
 
@@ -389,7 +458,7 @@ class OAuthServer:
             route,
             methods=["GET"],
             dependencies=[Depends(rate_limit)],
-            route_class_override=_JsonErrorRoute,
+            route_class_override=_ConsentRoute,
             include_in_schema=False,
         )
 
@@ -401,12 +470,6 @@ class OAuthServer:
             decision_route,
             methods=["POST"],
             dependencies=[Depends(rate_limit)],
-            route_class_override=_JsonErrorRoute,
+            route_class_override=_ConsentRoute,
             include_in_schema=False,
         )
-
-
-def _render_error(error: OAuthError, as_page: bool) -> Response:
-    if as_page:
-        return error_page(error.code, error.status_code, headers=error.headers)
-    return error_response(error)

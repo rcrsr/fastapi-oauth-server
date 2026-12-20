@@ -12,10 +12,12 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_oauth_server import InMemoryClientStore
+from fastapi_oauth_server import InMemoryClientStore, OAuthServer, cimd
+from fastapi_oauth_server.config import ClientMetadataConfig, MetadataResponse
 from fastapi_oauth_server.constants import AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS, OAuthError, read_bounded_body
 from fastapi_oauth_server.models import ClientRecord
+from tests.conftest import ServerKwargs
 
 _REGISTER = "/oauth/register"
 _REDIRECT = "https://app.example.com/cb"
@@ -395,6 +397,168 @@ async def test_register_client_hook_raising_returns_server_error_and_logs_hook_n
     assert "boom internal detail" not in response.text
     assert "approve_registration" in caplog.text
     assert store.created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_client_fires_observer_once_with_stored_record_and_no_secret(
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    calls: list[ClientRecord] = []
+    stored: list[ClientRecord | None] = []
+
+    async def observe(client: ClientRecord) -> None:
+        calls.append(client)
+        stored.append(await store.get_client(client.client_id))
+
+    http = make_client(make_app(client_store=store, on_client_registered=observe))
+
+    response = await http.post(_REGISTER, json=_body(token_endpoint_auth_method="client_secret_post"))
+
+    assert response.status_code == 201
+    assert [c.client_id for c in calls] == [response.json()["client_id"]]
+    assert stored[0] is not None
+    assert response.json()["client_secret"] not in calls[0].model_dump_json()
+    assert calls[0] is not store.created[0][0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_client_observer_not_fired_when_approval_refuses(
+    store: _SpyClientStore,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    calls: list[ClientRecord] = []
+
+    async def observe(client: ClientRecord) -> None:
+        calls.append(client)
+
+    async def refuse(record: ClientRecord) -> bool:
+        return False
+
+    app = FastAPI()
+    server = OAuthServer(**server_kwargs, client_store=store, approve_registration=refuse, on_client_registered=observe)
+    app.include_router(server.router)
+    http = make_client(app)
+
+    response = await http.post(_REGISTER, json=_body())
+
+    assert response.status_code == 400
+    assert calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_register_client_observer_not_fired_when_store_create_raises(
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> None:
+    calls: list[ClientRecord] = []
+
+    async def observe(client: ClientRecord) -> None:
+        calls.append(client)
+
+    app = FastAPI()
+    app.include_router(
+        OAuthServer(**server_kwargs, client_store=_FailingClientStore(), on_client_registered=observe).router
+    )
+    http = make_client(app)
+
+    response = await http.post(_REGISTER, json=_body())
+
+    assert response.status_code == 500
+    assert calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["mutate", "raise"])
+async def test_register_client_observer_cannot_change_response(
+    failure: str,
+    store: _SpyClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[str] = []
+
+    async def observe(client: ClientRecord) -> None:
+        calls.append(client.client_id)
+        client.redirect_uris.append("https://evil.example.com/cb")
+        client.client_name = "Mutated"
+        if failure == "raise":
+            raise RuntimeError("observer failed")
+
+    http = make_client(make_app(client_store=store, on_client_registered=observe))
+
+    with caplog.at_level(logging.ERROR):
+        response = await http.post(_REGISTER, json=_body(client_name="App"))
+
+    assert response.status_code == 201
+    assert calls == [response.json()["client_id"]]
+    assert response.json()["redirect_uris"] == [_REDIRECT]
+    assert response.json()["client_name"] == "App"
+    stored = await store.get_client(response.json()["client_id"])
+    assert stored is not None
+    assert stored.redirect_uris == [_REDIRECT]
+    assert stored.client_name == "App"
+    live = store.created[0][0]
+    assert live.redirect_uris == [_REDIRECT]
+    assert live.client_name == "App"
+    if failure == "raise":
+        assert "Hook on_client_registered raised" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_authorize_metadata_document_client_does_not_fire_registration_observer(
+    store: _SpyClientStore,
+    server_kwargs: ServerKwargs,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[ClientRecord] = []
+    url = "https://docs.example.com/client.json"
+
+    async def observe(client: ClientRecord) -> None:
+        calls.append(client)
+
+    async def vetted(hostname: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    async def fetch(url: str, address: str) -> MetadataResponse:
+        document = {"client_id": url, "client_name": "Doc", "redirect_uris": ["https://docs.example.com/cb"]}
+        return MetadataResponse(200, json.dumps(document).encode())
+
+    monkeypatch.setattr(cimd, "_vetted_address", vetted)
+    app = FastAPI()
+    app.include_router(
+        OAuthServer(
+            **server_kwargs,
+            client_store=store,
+            client_metadata=ClientMetadataConfig(fetch=fetch),
+            on_client_registered=observe,
+        ).router
+    )
+    http = make_client(app)
+
+    response = await http.get(
+        "/oauth/authorize",
+        params={
+            "response_type": "code",
+            "client_id": url,
+            "redirect_uri": "https://docs.example.com/cb",
+            "state": "s",
+            "code_challenge": "a" * 43,
+            "code_challenge_method": "S256",
+        },
+    )
+
+    assert response.status_code == 302
+    assert calls == []
 
 
 @pytest.mark.integration

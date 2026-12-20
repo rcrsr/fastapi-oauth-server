@@ -512,6 +512,7 @@ async def test_revoke_refresh_token_past_absolute_expiry_but_inside_sliding_wind
     frozen_clock[0] = start + timedelta(hours=25)
     stored = await grants.get_refresh_token(hash_token(str(second["refresh_token"])))
     assert stored is not None
+    assert stored.absolute_expires_at is not None
     assert stored.absolute_expires_at == start + timedelta(days=1)
     assert stored.absolute_expires_at <= frozen_clock[0] < stored.expires_at
     grants.calls.clear()
@@ -521,3 +522,170 @@ async def test_revoke_refresh_token_past_absolute_expiry_but_inside_sliding_wind
     _assert_empty_ok(response)
     assert "delete_grant" not in grants.calls
     assert await grants.find_grant("u1", "c1", _RESOURCE) is not None
+
+
+class _RevokeRecorder:
+    """Records on_revoke calls and whether the grant was already gone from the store inside the hook."""
+
+    def __init__(self, grants: InMemoryGrantStore) -> None:
+        self.grants = grants
+        self.calls: list[GrantRecord] = []
+        self.gone: list[bool] = []
+        self.fail = False
+
+    async def __call__(self, grant: GrantRecord) -> None:
+        self.calls.append(grant)
+        self.gone.append(await self.grants.get_grant(grant.grant_id) is None)
+        if self.fail:
+            raise RuntimeError("observer down")
+
+
+@pytest.fixture(name="revokes")
+def revokes_fixture(grants: _SpyGrantStore) -> _RevokeRecorder:
+    return _RevokeRecorder(grants)
+
+
+@pytest.fixture(name="observed_client")
+def observed_client_fixture(
+    make_app: Callable[..., FastAPI],
+    clients: InMemoryClientStore,
+    grants: _SpyGrantStore,
+    revokes: _RevokeRecorder,
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+) -> httpx2.AsyncClient:
+    return make_client(make_app(client_store=clients, grant_store=grants, on_revoke=revokes))
+
+
+@pytest.fixture(name="observed_issue")
+def observed_issue_fixture(
+    observed_client: httpx2.AsyncClient,
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> _Issue:
+    async def issue(client_id: str = "c1", user_id: str = "u1") -> dict[str, object]:
+        return await _mint(observed_client, issue_code, exchange_code, client_id, user_id)
+
+    return issue
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_key", ["refresh_token", "access_token"])
+async def test_on_revoke_fires_with_the_deleted_grant_for_refresh_and_access_tokens(
+    token_key: str, observed_client: httpx2.AsyncClient, observed_issue: _Issue, revokes: _RevokeRecorder
+) -> None:
+    tokens = await observed_issue()
+
+    response = await observed_client.post(_REVOKE, data={"token": str(tokens[token_key]), "client_id": "c1"})
+
+    _assert_empty_ok(response)
+    assert [(g.user_id, g.client_id) for g in revokes.calls] == [("u1", "c1")]
+    assert revokes.gone == [True]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_revoke_stays_silent_for_unknown_and_other_client_tokens(
+    observed_client: httpx2.AsyncClient, observed_issue: _Issue, revokes: _RevokeRecorder
+) -> None:
+    tokens = await observed_issue()
+
+    for token in ("unknown-token", str(tokens["refresh_token"]), str(tokens["access_token"])):
+        _assert_empty_ok(await observed_client.post(_REVOKE, data={"token": token, "client_id": "c2"}))
+    _assert_empty_ok(await observed_client.post(_REVOKE, data={"token": "unknown-token", "client_id": "c1"}))
+
+    assert revokes.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_revoke_raising_still_gives_empty_ok_and_deletes_the_grant(
+    observed_client: httpx2.AsyncClient, observed_issue: _Issue, revokes: _RevokeRecorder
+) -> None:
+    tokens = await observed_issue()
+    revokes.fail = True
+
+    response = await observed_client.post(_REVOKE, data={"token": str(tokens["refresh_token"]), "client_id": "c1"})
+
+    _assert_empty_ok(response)
+    assert len(revokes.calls) == 1
+    assert (await _refresh(observed_client, tokens["refresh_token"])).status_code == 400
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_revoke_fires_once_when_the_revoked_token_was_already_rotated(
+    observed_client: httpx2.AsyncClient, observed_issue: _Issue, revokes: _RevokeRecorder
+) -> None:
+    first = await observed_issue()
+    refreshed = await _refresh(observed_client, first["refresh_token"])
+    assert refreshed.status_code == 200
+    second = refreshed.json()
+    assert second["refresh_token"] != first["refresh_token"]
+
+    response = await observed_client.post(_REVOKE, data={"token": str(first["refresh_token"]), "client_id": "c1"})
+
+    _assert_empty_ok(response)
+    assert [(g.user_id, g.client_id) for g in revokes.calls] == [("u1", "c1")]
+    assert revokes.gone == [True]
+    _assert_error(await _refresh(observed_client, second["refresh_token"]), 400, "invalid_grant")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_key", ["refresh_token", "access_token"])
+async def test_on_revoke_fires_once_when_the_same_token_is_revoked_twice(
+    token_key: str, observed_client: httpx2.AsyncClient, observed_issue: _Issue, revokes: _RevokeRecorder
+) -> None:
+    tokens = await observed_issue()
+    form = {"token": str(tokens[token_key]), "client_id": "c1"}
+
+    first = await observed_client.post(_REVOKE, data=form)
+    second = await observed_client.post(_REVOKE, data=form)
+
+    _assert_empty_ok(first)
+    _assert_empty_ok(second)
+    assert len(revokes.calls) == 1
+
+
+class _LiveGrantStore(_SpyGrantStore):
+    """Records the grant instance get_grant hands the library, with a snapshot of it at that moment."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.returned: list[GrantRecord] = []
+        self.snapshots: list[dict[str, object]] = []
+
+    async def get_grant(self, grant_id: str) -> GrantRecord | None:
+        grant = await super().get_grant(grant_id)
+        if grant is not None:
+            self.returned.append(grant)
+            self.snapshots.append(grant.model_dump())
+        return grant
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_on_revoke_hook_mutating_its_grant_leaves_the_library_instance_unchanged(
+    clients: InMemoryClientStore,
+    make_app: Callable[..., FastAPI],
+    make_client: Callable[[FastAPI], httpx2.AsyncClient],
+    issue_code: Callable[..., Awaitable[tuple[str, str]]],
+    exchange_code: Callable[..., Awaitable[httpx2.Response]],
+) -> None:
+    store = _LiveGrantStore()
+
+    async def mutate(grant: GrantRecord) -> None:
+        grant.scopes.append("tampered")
+        grant.user_id = "tampered"
+
+    http = make_client(make_app(client_store=clients, grant_store=store, on_revoke=mutate, current_user=header_user))
+    tokens = await _mint(http, issue_code, exchange_code)
+    store.returned.clear()
+    store.snapshots.clear()
+
+    response = await http.post(_REVOKE, data={"token": str(tokens["refresh_token"]), "client_id": "c1"})
+
+    _assert_empty_ok(response)
+    assert store.returned
+    assert [grant.model_dump() for grant in store.returned] == store.snapshots

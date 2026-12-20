@@ -15,12 +15,15 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from fastapi import FastAPI, Header
 
 from fastapi_oauth_server import (
+    AddTokenClaimsHook,
+    ApproveGrantHook,
     ApproveRegistrationHook,
     AuthMethod,
     ClientMetadataConfig,
     ClientRecord,
     ClientStore,
     EphemeralStore,
+    ErrorPageHook,
     GrantRecord,
     GrantStore,
     GrantType,
@@ -28,7 +31,10 @@ from fastapi_oauth_server import (
     LifetimeConfig,
     NormalizeScopeHook,
     OAuthServer,
-    OnGrantHook,
+    OnClientRegisteredHook,
+    OnErrorHook,
+    OnReplayHook,
+    OnRevokeHook,
     RateLimitHook,
     RefreshTokenRecord,
     models,
@@ -96,8 +102,14 @@ class ServerKwargs(TypedDict, total=False):
     lifetimes: LifetimeConfig | None
     normalize_scope: NormalizeScopeHook | None
     approve_registration: ApproveRegistrationHook | None
-    on_grant: OnGrantHook | None
+    approve_grant: ApproveGrantHook | None
     rate_limit: RateLimitHook | None
+    error_page: ErrorPageHook | None
+    on_error: OnErrorHook | None
+    add_token_claims: AddTokenClaimsHook | None
+    on_replay: OnReplayHook | None
+    on_client_registered: OnClientRegisteredHook | None
+    on_revoke: OnRevokeHook | None
     extra_metadata_paths: Sequence[str]
     protected_resource_metadata: bool
 

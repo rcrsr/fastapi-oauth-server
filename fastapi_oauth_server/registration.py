@@ -12,7 +12,7 @@ from fastapi_oauth_server.client_approval import REGISTRATION_PROTECTED_FIELDS, 
 from fastapi_oauth_server.config import ServerSettings
 from fastapi_oauth_server.constants import SUPPORTED_RESPONSE_TYPES, AuthMethod, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import generate_id, generate_token
-from fastapi_oauth_server.errors import OAuthError, read_bounded_body, require_json_content_type
+from fastapi_oauth_server.errors import OAuthError, notify_hook, read_bounded_body, require_json_content_type
 from fastapi_oauth_server.models import ClientRecord, is_https_url
 from fastapi_oauth_server.redirects import validate_registered_redirect_uris
 
@@ -72,6 +72,7 @@ def build_register_handler(settings: ServerSettings) -> Callable[[Request], Awai
     """
     client_store = settings.client_store
     approve = settings.approve_registration
+    observe = settings.on_client_registered
 
     async def register(request: Request) -> Response:
         require_json_content_type(request, ErrorCode.INVALID_CLIENT_METADATA)
@@ -83,7 +84,9 @@ def build_register_handler(settings: ServerSettings) -> Callable[[Request], Awai
             record = await approve_client(approve, record, settings.scopes, protected=REGISTRATION_PROTECTED_FIELDS)
         secret = generate_token() if record.token_endpoint_auth_method in _SECRET_METHODS else None
         await client_store.create_client(record, secret)
-        return JSONResponse(_response_body(record, secret), status_code=201, headers={"Cache-Control": "no-store"})
+        response_body = _response_body(record, secret)
+        await notify_hook("on_client_registered", observe, record.model_copy(deep=True))
+        return JSONResponse(response_body, status_code=201, headers={"Cache-Control": "no-store"})
 
     return register
 
