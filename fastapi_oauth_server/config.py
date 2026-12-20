@@ -115,6 +115,7 @@ OnErrorHook = Callable[[ErrorCode, int, Endpoint], Awaitable[None]]
 It runs after the error is decided and cannot change the response; its exceptions are logged. The status
 is the error's own status, which is 302 for a redirect error at `/authorize` and 200 for an `approve_grant`
 refusal returned in the decision's `redirect_url`; an `error_page` hook may send the user a different status.
+It does not run for a user denial.
 """
 
 OnReplayHook = Callable[[GrantRecord, GrantType], Awaitable[None]]
