@@ -99,7 +99,7 @@ client_metadata = ClientMetadataConfig(fetch=fetch)
 
 ### `NormalizeScopeHook`
 
-Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out. The hook may raise `OAuthError` with `invalid_scope`; see the Hooks table in the guide.
+Async hook choosing the scopes of a request: requested scopes (or None) and the client in, scopes out. The hook may raise `OAuthError` with `invalid_scope`; see the Hooks table in the guide. The client is a copy, so mutations do not persist.
 
 ```python
 from collections.abc import Sequence
@@ -147,7 +147,7 @@ async def approve_grant(
 
 Async hook run before each token issuance: grant, scopes, and grant type in, extra claims or None out. A decider hook.
 
-The claims go into the access token only, never the token response, and names the grant already carries as extra claims are refused. The grant is a copy. The hook has no allowed refusal code: any raise is a `server_error`. It may run for an issuance that then issues nothing (a concurrent refresh that loses the race, which also ends the grant, or a token over 8 KiB), so keep it side-effect free.
+The claims go into the access token only, never the token response, and names the grant already carries as extra claims are refused. The grant is a copy. The hook has no allowed refusal code: any raise is a `server_error`. It may run for an issuance that then issues nothing (a concurrent refresh that loses the race, which also ends the grant, or a token over 8 KiB), so keep it side-effect free. A failure at the code exchange consumes the code, so the client must restart authorization.
 
 ```python
 from collections.abc import Sequence
@@ -180,9 +180,9 @@ async def error_page(code: ErrorCode, status_code: int) -> Response:
 
 ### `OnErrorHook`
 
-Async observer run once for every error turned into a response: code, the error's status, and endpoint in.
+Async observer run once for every OAuth error response: code, the error's status, and endpoint in.
 
-It runs after the error is decided and cannot change the response; its exceptions are logged. The status is the error's own status, which is 302 for a redirect error at `/authorize` and 200 for an `approve_grant` refusal returned in the decision's `redirect_url`; an `error_page` hook may send the user a different status. It does not run for a user denial.
+It runs after the error is decided and cannot change the response; its exceptions are logged. The status is the error's own status, which is 302 for a redirect error at `/authorize` and 200 for an `approve_grant` refusal returned in the decision's `redirect_url`; an `error_page` hook may send the user a different status. It does not run for a user denial, and it does not report framework-level HTTP or validation errors. It fires for errors a client can trigger, so keep it cheap. Observers run inline before the response is sent, so return quickly and hand slow work, such as a remote audit sink or other I/O, to a queue or background task.
 
 ```python
 from fastapi_oauth_server import Endpoint, ErrorCode
@@ -197,7 +197,7 @@ async def on_error(code: ErrorCode, status_code: int, endpoint: Endpoint) -> Non
 Async observer run when a used refresh token or a redeemed authorization code is replayed: the
 grant (a copy) and the grant type of the replayed credential in.
 
-It runs after the grant is deleted and cannot change the response; its exceptions are logged. It needs `consent_url` and `current_user`.
+It runs after the grant is deleted and cannot change the response; its exceptions are logged. It needs `consent_url` and `current_user`. Delivery is at-least-once: concurrent requests replaying the same credential can each notify. Observers run inline before the response is sent, so return quickly and hand slow work, such as a remote audit sink or other I/O, to a queue or background task.
 
 ```python
 from fastapi_oauth_server import GrantRecord, GrantType
@@ -211,7 +211,7 @@ async def on_replay(grant: GrantRecord, grant_type: GrantType) -> None:
 
 Async observer run after a dynamic registration is stored: the client (a copy) in.
 
-It cannot change the response; its exceptions are logged. It needs `dynamic_registration`.
+It cannot change the response; its exceptions are logged. It needs `dynamic_registration`. Observers run inline before the response is sent, so return quickly and hand slow work, such as a remote audit sink or other I/O, to a queue or background task. A slow observer delays the response that carries the one-time `client_secret`.
 
 ```python
 from fastapi_oauth_server import ClientRecord
@@ -225,8 +225,7 @@ async def on_client_registered(client: ClientRecord) -> None:
 
 Async observer run after a revocation deletes a grant: the grant (a copy) in.
 
-It stays silent when the revocation changed nothing. It cannot change the response; its exceptions are
-logged.
+It stays silent for a token that is unknown or does not belong to the client. Delivery is at-least-once: concurrent requests revoking the same credential can each notify. It cannot change the response; its exceptions are logged. Observers run inline before the response is sent, so return quickly and hand slow work, such as a remote audit sink or other I/O, to a queue or background task.
 
 ```python
 from fastapi_oauth_server import GrantRecord

@@ -164,17 +164,22 @@ class OAuthServer:
                 raises or returns a non-`Response` falls back to the built-in page; the response is forced
                 to `Cache-Control: no-store`. Needs `consent_url` and `current_user`.
             on_error: Optional async observer taking the error code, the error's status, and `Endpoint`, run once
-                per error turned into a response and before `error_page` renders. It cannot change the
-                response; its exceptions are logged. An `error_page` hook may send the user a different status.
+                per OAuth error response, before `error_page` renders; not run for a user denial or a framework
+                HTTP or validation error. It cannot change the response; its exceptions are logged. An
+                `error_page` hook may send the user a different status. Observers run inline, so they must
+                return quickly; hand slow work to a queue or background task.
             add_token_claims: Optional async decider taking the grant (a copy), scopes, and grant type on
                 every issuance; returns extra access-token claims or None. Any raise is a `server_error`. It can
-                run for an issuance that then fails, so keep it side-effect free.
+                run for an issuance that then fails, so keep it side-effect free. A failure at the code exchange
+                consumes the code, so the client must restart authorization.
             on_replay: Optional async observer taking the grant (a copy) and grant type when a used
                 refresh token or redeemed authorization code is replayed. Needs `consent_url` and
-                `current_user`.
+                `current_user`. Delivery is at-least-once, and it runs inline, so it must return quickly.
             on_client_registered: Optional async observer taking the client (a copy) after a dynamic
-                registration is stored. Needs `dynamic_registration`.
+                registration is stored. Needs `dynamic_registration`. It runs inline, so it must return quickly; a
+                slow observer delays the one-time `client_secret` response.
             on_revoke: Optional async observer taking the grant (a copy) after a revocation deletes it.
+                Delivery is at-least-once, and it runs inline, so it must return quickly.
             extra_metadata_paths: Additional paths that serve the metadata document.
             protected_resource_metadata: Serve RFC 9728 metadata per resource and name it in guard challenges.
 

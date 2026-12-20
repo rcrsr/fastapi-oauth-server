@@ -294,7 +294,8 @@ class _HookSpy:
             raise RuntimeError(_INTERNAL_TEXT)
 
 
-_OBSERVERS = ("on_error", "on_replay", "on_revoke", "on_client_registered", "add_token_claims")
+_OBSERVERS = ("on_error", "on_replay", "on_revoke", "on_client_registered")
+_HOOK_SPIES = (*_OBSERVERS, "add_token_claims")
 
 
 class _GrantHook:
@@ -355,7 +356,7 @@ def build_env_fixture(make_client: Callable[[FastAPI], httpx2.AsyncClient]) -> C
         grants = SpyGrantStore()
         ephemeral = _SpyEphemeralStore()
         rate_limit = _RateLimit()
-        hooks = {name: _HookSpy() for name in _OBSERVERS}
+        hooks = {name: _HookSpy() for name in _HOOK_SPIES}
         arguments: ServerKwargs = {
             "issuer": _ISSUER,
             "resources": [_RESOURCE],
@@ -553,7 +554,7 @@ async def test_log_records_at_debug_never_carry_secrets_or_request_bodies(
     exchange_code: Callable[..., Awaitable[httpx2.Response]],
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    for name in _OBSERVERS[:-1]:
+    for name in _OBSERVERS:
         env.hooks[name].fail = True
 
     found = await _run_every_flow(env, issue_code, exchange_code)
@@ -562,7 +563,7 @@ async def test_log_records_at_debug_never_carry_secrets_or_request_bodies(
     found["signing key"] = _SIGNING_KEY
     records = [r for r in caplog.records if r.name.startswith("fastapi_oauth_server")]
     assert any(r.levelno == logging.ERROR for r in records)
-    for name in _OBSERVERS:
+    for name in _HOOK_SPIES:
         assert env.hooks[name].calls, name
         assert any(f"Hook {name} raised" in r.getMessage() for r in records), name
     text = "\n".join(_rendered(r) for r in records)

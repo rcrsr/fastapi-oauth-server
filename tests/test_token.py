@@ -23,7 +23,7 @@ from fastapi_oauth_server import (
 )
 from fastapi_oauth_server.constants import AuthMethod, Endpoint, ErrorCode, GrantType
 from fastapi_oauth_server.crypto import decode_jwt, hash_token, load_signing_key
-from fastapi_oauth_server.errors import ERROR_DESCRIPTIONS
+from fastapi_oauth_server.errors import _RESERVED_HOOK_NAMES, ERROR_DESCRIPTIONS
 from fastapi_oauth_server.models import (
     AuthorizationCode,
     GrantRecord,
@@ -2108,11 +2108,21 @@ async def test_add_token_claims_adds_claim_to_access_token_for_every_grant_type(
     ]
 
 
+@pytest.mark.unit
+def test_reserved_hook_names_match_the_documented_set() -> None:
+    expected = frozenset(
+        {
+            "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "scope", "client_id", "grant_id",
+            "sub_type", "access_token", "token_type", "expires_in", "refresh_token",
+        }
+    )  # fmt: skip
+
+    assert expected == _RESERVED_HOOK_NAMES
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "name", ["iss", "sub", "aud", "client_id", "scope", "jti", "iat", "exp", "grant_id", "sub_type"]
-)
+@pytest.mark.parametrize("name", sorted(_RESERVED_HOOK_NAMES))
 async def test_add_token_claims_reserved_name_fails_with_server_error_and_issues_no_token(
     name: str,
     make_app: Callable[..., FastAPI],
@@ -2307,15 +2317,18 @@ async def test_on_replay_stays_silent_for_unknown_expired_and_other_client_token
 ) -> None:
     clients.add(_client_record("c2"))
     first = await _first_tokens(replay_client, ephemeral)
+    responses: list[httpx2.Response] = []
 
-    await replay_client.post(_TOKEN, data=_refresh_form("unknown-token"))
-    await replay_client.post(_TOKEN, data=_form(code="unknown"))
-    await replay_client.post(_TOKEN, data=_form(client_id="c2"))
-    await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"], client_id="c2"))
+    responses.append(await replay_client.post(_TOKEN, data=_refresh_form("unknown-token")))
+    responses.append(await replay_client.post(_TOKEN, data=_form(code="unknown")))
+    responses.append(await replay_client.post(_TOKEN, data=_form(client_id="c2")))
+    responses.append(await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"], client_id="c2")))
     frozen_clock[0] += timedelta(days=400)
-    await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"]))
-    await replay_client.post(_TOKEN, data=_form())
+    responses.append(await replay_client.post(_TOKEN, data=_refresh_form(first["refresh_token"])))
+    responses.append(await replay_client.post(_TOKEN, data=_form()))
 
+    for response in responses:
+        _assert_error(response, 400, "invalid_grant")
     assert replays.calls == []
 
 
